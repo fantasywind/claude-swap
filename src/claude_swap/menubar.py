@@ -21,6 +21,7 @@ import os
 import platform
 import plistlib
 import re
+import shlex
 import sys
 import threading
 import time
@@ -33,7 +34,7 @@ from claude_swap import launch_agent, oauth, pace
 from claude_swap.exceptions import ClaudeSwitchError, CredentialReadError
 from claude_swap.fsutil import atomic_write_text
 from claude_swap.printer import warning
-from claude_swap.switcher import SENTINEL_NOTES, USAGE_RELOGIN_REQUIRED
+from claude_swap.switcher import SENTINEL_NOTES, USAGE_RELOGIN_REQUIRED, sentinel_note
 
 ICON = "⇄"
 REFRESH_CHOICES: tuple[int, ...] = (30, 60, 300)
@@ -320,7 +321,7 @@ def menu_note(note: str, limit: int = MENU_NOTE_LIMIT) -> str:
     """The state half of a sentinel note, sized for a menu row.
 
     ``SENTINEL_NOTES`` carry a remedy after an em dash ("re-login needed —
-    refresh token dead; log in with Claude Code, then run: cswap add"), which
+    refresh token dead; run: cswap login"), which
     ``cswap list`` has the width for. A menu is as wide as its widest row, so
     one expired account otherwise doubles the menu and pushes every other
     row's numbers to the far edge. The row keeps the state; the full note
@@ -558,7 +559,24 @@ def parse_switch_history(log_text: str, limit: int = SWITCH_HISTORY_LIMIT) -> li
     return out[-limit:][::-1]
 
 
-def _account_display_usage(entry) -> dict | str | None:
+LOGIN_COMMAND_NAME = "login.command"
+
+
+def write_login_command(backup_dir: Path, program: list[str]) -> Path:
+    """Write the script that runs ``cswap login`` in a terminal window.
+
+    Claude Code's sign-in is a terminal prompt and the menu bar has no
+    terminal. macOS opens a ``.command`` file in the user's terminal app, so
+    the menu item hands the sign-in over through one. The file holds the
+    command line and nothing else.
+    """
+    path = backup_dir / LOGIN_COMMAND_NAME
+    atomic_write_text(path, f"#!/bin/sh\nexec {shlex.join([*program, 'login'])}\n")
+    path.chmod(0o700)
+    return path
+
+
+def _account_display_usage(entry, account_num: str | int | None = None) -> dict | str | None:
     """Menu-display usage for a ``UsageEntry``.
 
     A human-readable note for a sentinel state (token expired / API key /
@@ -566,7 +584,7 @@ def _account_display_usage(entry) -> dict | str | None:
     ``None``.
     """
     if entry.sentinel:
-        return SENTINEL_NOTES.get(entry.sentinel, entry.sentinel)
+        return sentinel_note(entry.sentinel, account_num)
     return entry.last_good
 
 
@@ -599,7 +617,7 @@ def _adapt_snapshot(snap) -> dict:
     active_usage = None
     active_alias = None
     for acc in snap.accounts:
-        display = _account_display_usage(acc.usage)
+        display = _account_display_usage(acc.usage, acc.number)
         accounts.append(
             (
                 acc.number, acc.email, acc.is_active, display, acc.usage.last_good,
@@ -856,6 +874,7 @@ def run(switcher) -> int:
             self._refreshing = False
             self._config_path = switcher._get_claude_config_path()
             self._config_mtime = 0.0
+            self._config_email: str | None = None  # the account the config last named
             self._last_usage_log: dict = {}  # account num -> last-logged (5h, 7d) key
             # Auto-switch engine (the same one `cswap auto` runs), hosted in a
             # background thread while enabled.
@@ -977,12 +996,16 @@ def run(switcher) -> int:
 
         def _detect_active_change(self):
             # Reflect account switches from any source (menu, CLI, auto engine)
-            # within ~1s. Detecting *which* account is active is a cheap local
-            # read of ~/.claude.json -- no Keychain or usage API -- so we can do
-            # it on every tick. We gate the read on the file's mtime (a cheap
+            # within ~1s. A switch rewrites the account ~/.claude.json names,
+            # and reading that is cheap -- no Keychain or usage API -- so we can
+            # do it on every tick. We gate the read on the file's mtime (a cheap
             # stat) so a large config isn't parsed each second, and only kick a
-            # refresh when the active email actually changed (Claude Code rewrites
-            # this file often for unrelated reasons).
+            # refresh when the named email actually changed (Claude Code rewrites
+            # this file often for unrelated reasons). The refresh then reads
+            # which account is active from the login. The name is compared
+            # with the last name seen, not with the active account: the two
+            # can differ for as long as another host's relabel stands, and
+            # every rewrite of the file would start a refresh.
             if self._refreshing:
                 return  # a worker is already in-flight; it refreshes the marker
             try:
@@ -994,7 +1017,8 @@ def run(switcher) -> int:
             self._config_mtime = mtime
             current = self.switcher._get_current_account()
             email = current[0] if current else None
-            if email and email != self.snapshot.get("active_email"):
+            if email and email != self._config_email:
+                self._config_email = email
                 self.refresh_async()
 
         # ---- auto-switch engine ----------------------------------------------
@@ -1190,6 +1214,9 @@ def run(switcher) -> int:
 
         def _add_menu(self, rumps):
             menu = rumps.MenuItem("Add account")
+            menu.add(rumps.MenuItem(
+                "Sign in to another account…", callback=self.on_add_signin
+            ))
             menu.add(rumps.MenuItem("From current login", callback=self.on_add_login))
             if hasattr(self.switcher, "add_account_from_token"):
                 menu.add(rumps.MenuItem("From setup-token…", callback=self.on_add_token))
@@ -1496,9 +1523,11 @@ def run(switcher) -> int:
 
         def _make_remove(self, num):
             def cb(_sender):
+                desktop_note = self.switcher.desktop_removal_note(str(num))
                 if rumps.alert(
                     title="Remove account",
-                    message=f"Remove account {num}?",
+                    message=f"Remove account {num}?"
+                    + (f"\n\n{desktop_note}" if desktop_note else ""),
                     ok="Remove",
                     cancel="Cancel",
                 ) == 1:  # 1 == OK
@@ -1515,6 +1544,20 @@ def run(switcher) -> int:
                 ):
                     self.refresh_async()
             return cb
+
+        def on_add_signin(self, _sender):
+            import subprocess
+            try:
+                script = write_login_command(
+                    self.switcher.backup_dir, launch_agent.resolve_program()
+                )
+                subprocess.run(["open", str(script)], check=True)
+            except (OSError, subprocess.CalledProcessError) as e:
+                rumps.alert(
+                    title="claude-swap",
+                    message=f"Couldn't open a terminal for the sign-in ({e}). "
+                            "Run `cswap login` in a terminal instead.",
+                )
 
         def on_add_login(self, _sender):
             if self._guard(self.switcher.add_account):
