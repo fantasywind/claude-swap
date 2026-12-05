@@ -8031,3 +8031,121 @@ class TestHeaderProbeReadings:
         })
         assert outcome is TickOutcome.SWITCHED
         assert h.active_number() == 3
+
+
+class TestSwitchBudget:
+    """``max_switches_per_hour`` holds the engine's own choices, not escapes."""
+
+    def _harness(self, temp_home, **kwargs) -> EngineHarness:
+        h = EngineHarness(
+            temp_home, cooldown_seconds=0.0, max_switches_per_hour=2, **kwargs
+        )
+        for num, email in (
+            (1, "a@example.com"), (2, "b@example.com"), (3, "c@example.com"),
+        ):
+            h.seed(num, email)
+        h.make_live("a@example.com", 1)
+        return h
+
+    @staticmethod
+    def _reasons(h: EngineHarness) -> list[str]:
+        return [e.reason for e in h.events if isinstance(e, NoSwitchEvent)]
+
+    @staticmethod
+    def _spend(h: EngineHarness, *ages: float) -> None:
+        h.engine._mutate_state(
+            lambda s: s.update(recentSwitchAt=[h.clock() - a for a in ages])
+        )
+
+    def test_switch_within_budget_is_recorded(self, temp_home):
+        h = self._harness(temp_home)
+        outcome = h.tick_with_usage(
+            {"1": _usage(95), "2": _usage(10), "3": _usage(50)}
+        )
+        assert outcome is TickOutcome.SWITCHED
+        assert h.state()["recentSwitchAt"] == [h.clock()]
+
+    def test_spent_budget_blocks_proactive(self, temp_home):
+        h = self._harness(temp_home)
+        self._spend(h, 600, 300)
+        outcome = h.tick_with_usage(
+            {"1": _usage(95), "2": _usage(10), "3": _usage(50)}
+        )
+        assert outcome is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
+        assert self._reasons(h) == ["switch-budget"]
+        detail = next(e.detail for e in h.events if isinstance(e, NoSwitchEvent))
+        assert "2/2" in detail and "~50 min" in detail
+
+    def test_spent_budget_blocks_consume_first(self, temp_home):
+        h = self._harness(temp_home, strategy="consume-first")
+        self._spend(h, 600, 300)
+        outcome = h.tick_with_usage(
+            {"1": _usage(95), "2": _usage(10), "3": _usage(50)}
+        )
+        assert outcome is TickOutcome.NO_ACTION
+        assert self._reasons(h) == ["switch-budget"]
+
+    def test_at_limit_ignores_budget(self, temp_home):
+        h = self._harness(temp_home)
+        self._spend(h, 600, 300)
+        outcome = h.tick_with_usage(
+            {"1": _usage(100), "2": _usage(10), "3": _usage(50)}
+        )
+        assert outcome is TickOutcome.SWITCHED
+        switch = next(e for e in h.events if isinstance(e, SwitchEvent))
+        assert switch.trigger == "at-limit"
+
+    def test_records_older_than_an_hour_expire(self, temp_home):
+        h = self._harness(temp_home)
+        self._spend(h, 4000, 300)
+        outcome = h.tick_with_usage(
+            {"1": _usage(95), "2": _usage(10), "3": _usage(50)}
+        )
+        assert outcome is TickOutcome.SWITCHED
+        assert len(h.state()["recentSwitchAt"]) == 2  # the old one is pruned
+
+    def test_zero_disables_the_budget(self, temp_home):
+        h = self._harness(temp_home)
+        h.settings = replace(h.settings, max_switches_per_hour=0)
+        h.engine = h._make_engine()
+        self._spend(h, *([60] * 10))
+        outcome = h.tick_with_usage(
+            {"1": _usage(95), "2": _usage(10), "3": _usage(50)}
+        )
+        assert outcome is TickOutcome.SWITCHED
+
+    def test_dry_run_does_not_record(self, temp_home):
+        h = self._harness(temp_home)
+        h.engine = h._make_engine(dry_run=True)
+        outcome = h.tick_with_usage(
+            {"1": _usage(95), "2": _usage(10), "3": _usage(50)}
+        )
+        assert outcome is TickOutcome.SWITCHED
+        assert "recentSwitchAt" not in h.state()
+
+    def test_locked_recheck_stops_a_stale_engine(self, temp_home):
+        h = self._harness(temp_home)
+        loser = h._make_engine()
+        self._spend(h, 600, 300)
+        real_read = loser._read_state
+        calls: list[bool] = []
+
+        def racing_read() -> dict:
+            calls.append(True)
+            return {} if len(calls) == 1 else real_read()
+
+        entries = {
+            num: _entry_for(value, h.clock.now)
+            for num, value in {
+                "1": _usage(95), "2": _usage(10), "3": _usage(50),
+            }.items()
+        }
+        with patch.object(loser, "_read_state", side_effect=racing_read):
+            with patch.object(
+                h.switcher, "usage_entries_by_account", return_value=entries
+            ):
+                outcome = loser.tick()
+        assert outcome is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
+        assert self._reasons(h) == ["switch-budget"]
