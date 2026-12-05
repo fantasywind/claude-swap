@@ -17,6 +17,10 @@ A cooldown (default 5 min) and a hysteresis margin stop it flip-flopping near th
 
 Under `consume-first` the margin (10 points by default, `autoswitch.hysteresisPct`) is instead the room a landing needs. A move made below the threshold only lands on an account with at least that many points left under every one of its lines, each window against its own line: the cooldown that move starts would otherwise hold it on an account that crosses its line minutes later. Setting the margin to 0 removes that bar. A move forced by the active account's line prefers targets with that room, under `weekly-first` too, and still takes the soonest reset when none has it. An at-limit or failover escape lands on an account below its lines before one over them under every strategy; under `consume-first` it keeps the soonest-reset order only among accounts with that room, and otherwise takes the one with the most quota left.
 
+## Switch budget
+
+Every switch makes each running Claude Code session rewrite its prompt cache (valid for an hour) on the new account, which costs tokens on every session at once. `autoswitch.maxSwitchesPerHour` (`--max-switches-per-hour`, 0–60, default 0 = no limit) caps how many switches the engine makes for itself in a rolling hour. Once that many have happened, the proactive, `consume-first`, priority and `active-stale` moves wait and report `switch-budget` with the time the next one is allowed; the same check runs again under the state lock, so two engines share one budget. Escapes from an account that cannot be used, `at-limit` and `failover`, are never held. The times are kept in `autoswitch_state.json` (`recentSwitchAt`, last hour only); a manual `cswap switch` is not counted. Under `--dry-run` nothing is recorded.
+
 ## A separate line for the weekly windows
 
 Set with `--weekly-threshold 97`, or `cswap config set autoswitch.weeklyThreshold 97`.
