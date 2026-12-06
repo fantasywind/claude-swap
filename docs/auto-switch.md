@@ -17,6 +17,19 @@ A cooldown (default 5 min) and a hysteresis margin stop it flip-flopping near th
 
 Under `consume-first` the margin (10 points by default, `autoswitch.hysteresisPct`) is instead the room a landing needs. A move made below the threshold only lands on an account with at least that many points left under every one of its lines, each window against its own line: the cooldown that move starts would otherwise hold it on an account that crosses its line minutes later. Setting the margin to 0 removes that bar. A move forced by the active account's line prefers targets with that room, under `weekly-first` too, and still takes the soonest reset when none has it. An at-limit or failover escape lands on an account below its lines before one over them under every strategy; under `consume-first` it keeps the soonest-reset order only among accounts with that room, and otherwise takes the one with the most quota left.
 
+## Switching early while idle
+
+Off by default. Set with `--quiet-band 5 --quiet-seconds 600`, or `cswap config set autoswitch.quietBandPct 5` and `autoswitch.quietSeconds 600`.
+
+When the active account is within `quietBandPct` points under its switch line (the window nearest its line, `[line - band, line)`) and no Claude Code transcript on the machine has been written for `quietSeconds`, the switch happens now instead of at the line, so it lands at a break in the work rather than in the middle of a task. The switch reports trigger `quiet-early`.
+
+- Idle is read from the newest modification time of `projects/**/*.jsonl` (subagent transcripts included) under the Claude config directory, `CLAUDE_CONFIG_DIR` honoured. Only names and times are read, and only while the account is inside the band. A missing or unreadable directory counts as busy.
+- The target is chosen as for a proactive move: below every one of its lines, and under `best` and `weekly-first` better than the active account by the hysteresis margin. Under `consume-first` and `priority-consume-first` the active account is treated as at its line, so the best-ranked usable account wins even where the normal ordering would have kept the active one.
+- It honours the cooldown. With no qualifying target it stays and reports `quiet-early-no-target`; that is not a block.
+- Band 0 leaves every other behaviour unchanged.
+
+The saving is limited, which is why it is opt-in. On one machine's 21 days of transcripts, the main conversation's prompt cache used the 1-hour TTL (`usage.cache_creation.ephemeral_1h_input_tokens`) with a median of 9 sessions warm at once, and each warm session rewrites its whole context on its next request after an account switch. Gaps of 10 minutes or more with no request anywhere came about 11 times a day. A simulation put the saving at roughly 0-16% of the switch cost.
+
 ## A separate line for the weekly windows
 
 Set with `--weekly-threshold 97`, or `cswap config set autoswitch.weeklyThreshold 97`.
