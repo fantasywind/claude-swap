@@ -77,6 +77,12 @@ class AutoSwitchSettings:
     strategy: str = "best"  # Opt-in alternatives are in AUTOSWITCH_STRATEGIES.
     include_api_key_accounts: bool = False
     unhealthy_ticks: int = 3
+    # Switch early, while the whole machine is quiet. ``quiet_band_pct``: how
+    # many points under the active account's switch line count as "near"
+    # (0 = off). ``quiet_seconds``: how long every Claude Code transcript must
+    # have gone unwritten. See ``claude_activity`` for the evidence.
+    quiet_band_pct: float = 0.0
+    quiet_seconds: int = 600
     # Comma-separated model display name(s) (e.g. "Fable" or "Fable,Opus"),
     # or "all" for every scoped window an account reports. Each named model's
     # per-model weekly limit is folded into the binding window, so the engine
@@ -217,6 +223,14 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "autoswitch", "unhealthyTicks", "unhealthy_ticks", "int", 1, 100,
             help="Consecutive failed polls before an account is unhealthy",
+        ),
+        SettingSpec(
+            "autoswitch", "quietBandPct", "quiet_band_pct", "float", 0.0, 30.0,
+            help="Switch early, while idle, once the active account is this many pct under its line (0: off)",
+        ),
+        SettingSpec(
+            "autoswitch", "quietSeconds", "quiet_seconds", "int", 60, 7200,
+            help="Seconds without any Claude Code transcript write that count as idle",
         ),
         SettingSpec(
             "autoswitch", "model", "model", "string",
@@ -785,6 +799,8 @@ def merged_with_cli(settings: AutoSwitchSettings, args) -> AutoSwitchSettings:
         ("include_api_key_accounts", "include_api_key_accounts"),
         ("model", "model"),
         ("strategy", "strategy"),
+        ("quiet_band", "quiet_band_pct"),
+        ("quiet_seconds", "quiet_seconds"),
     ):
         value = getattr(args, attr, None)
         if value is not None:

@@ -1093,6 +1093,7 @@ Examples:
   cswap auto --threshold 80        # switch earlier
   cswap auto --weekly-threshold 97 # let the weekly window run higher before switching
   cswap auto --model Fable         # also switch when the Fable weekly limit is hit
+  cswap auto --quiet-band 5        # within 5 points of the line, switch once idle
   cswap auto --json                # one JSON event per line (for scripts)
   cswap auto --once; echo $?       # single tick, outcome in exit code
   cswap auto --dry-run             # log decisions, never actually switch
@@ -1172,6 +1173,25 @@ Defaults live in settings.json in the backup root; flags override them.
             "'consume-first' (proactively use the account whose weekly window "
             "resets soonest), or 'priority-consume-first' (highest account "
             "priority, then soonest weekly reset; only targets below all switch lines)"
+        ),
+    )
+    parser.add_argument(
+        "--quiet-band",
+        type=float,
+        metavar="PCT",
+        help=(
+            "Switch early, while every Claude Code session is idle, once the "
+            "active account is within this many points under its switch line "
+            "(0-30; default 0 = off)"
+        ),
+    )
+    parser.add_argument(
+        "--quiet-seconds",
+        type=int,
+        metavar="S",
+        help=(
+            "Idle means no Claude Code transcript written for this long "
+            "(60-7200; default 600)"
         ),
     )
     parser.add_argument(
