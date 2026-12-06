@@ -22,7 +22,7 @@ It works on the same files and Keychain items Claude Code uses, and takes Claude
 **Core.**
 
 - `switcher.py`: `ClaudeAccountSwitcher`. Slots, add, remove, switch, swap, move, usage collection and the token refresh gate. See the map below.
-- `autoswitch.py`: `AutoSwitchEngine`. Decides when to switch and reports through typed events; it never prints. `lines.py` holds the per-window switch lines.
+- `autoswitch.py`: `AutoSwitchEngine`. Decides when to switch and reports through typed events; it never prints. `lines.py` holds the per-window switch lines. `claude_limit_watch.py` finds usage-limit 429s in Claude Code's transcripts, read-only, for `autoswitch.limitHitWatch`.
 - `session.py`: `SessionManager`, behind `cswap run`. `mappings.py` maps a directory to an account.
 - `signin.py`: runs Claude Code's own sign-in in a scratch profile for `cswap login` and returns what it stored.
 - `desktop.py`: behind `cswap desktop`. Starts a copy of the Claude Desktop app per account on a data folder of its own and finds the running ones.
@@ -64,7 +64,7 @@ Everything lives under the backup root (its location per platform is in the [REA
 | `configs/`, `credentials/` (Keychain on macOS) | `switcher.py` through `CredentialStore` | Each slot's backed-up config and credential |
 | `cache/usage.json` | `usage_store.py` | Last good usage reading and fetch state per account |
 | `settings.json` | `settings.py` | User preferences |
-| `autoswitch_state.json` | `autoswitch.py` | Cooldown and quarantined accounts |
+| `autoswitch_state.json` | `autoswitch.py` | Cooldown, quarantined accounts and the last transcript 429 acted on |
 | `mappings.json` | `mappings.py` | Directory to account |
 | `sessions/<num>-<email>/` | `session.py` | One Claude Code profile per account |
 | `signin/` | `signin.py` | The scratch Claude Code profile of a `cswap login`, present only while one runs |
