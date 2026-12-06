@@ -32,6 +32,12 @@ a 429 that keeps the active account's usage from being refreshed, the engine
 instead leaves only for an account it has just measured with room to spare
 (``_active_reading_blind``).
 
+With ``quiet_band_pct`` set, an account inside that many points under its
+line is also left early, trigger ``quiet-early``, once every Claude Code
+transcript has gone unwritten for ``quiet_seconds`` (``claude_activity``).
+It lands by the proactive rules, honours the cooldown, and stays put when no
+account qualifies.
+
 Cooldown, the recent switch times behind ``max_switches_per_hour`` and
 quarantine persist in ``<backup_root>/autoswitch_state.json``
 (so cron-driven ``cswap auto --once`` ticks behave across processes), mutated
@@ -53,7 +59,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import ClassVar
 
-from claude_swap import oauth, poll_policy
+from claude_swap import claude_activity, oauth, poll_policy
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.json_output import SCHEMA_VERSION, USAGE_TOKEN_EXPIRED
 from claude_swap.lines import BindingWindow, binding_window, line_room, window_line
@@ -83,7 +89,9 @@ STATE_SCHEMA_VERSION = 1
 # Triggers the engine chooses for itself. The cooldown and the hourly switch
 # budget hold these; ``at-limit`` and ``failover`` leave an account that cannot
 # be used and are never held.
-_DISCRETIONARY_TRIGGERS = ("proactive", "consume-first", "priority", "active-stale")
+_DISCRETIONARY_TRIGGERS = (
+    "proactive", "consume-first", "priority", "active-stale", "quiet-early",
+)
 # Every switch rewrites the prompt cache of all running sessions on the new
 # account; the cache lives one hour, so the budget counts over the same hour.
 SWITCH_BUDGET_WINDOW_S = 3600.0
@@ -356,7 +364,7 @@ class PollEvent(AutoSwitchEvent):
 class SwitchEvent(AutoSwitchEvent):
     kind: ClassVar[str] = "switch"
     # "proactive" | "at-limit" | "failover" | "consume-first" | "priority"
-    # | "active-stale"
+    # | "active-stale" | "quiet-early"
     trigger: str
     from_ref: dict | None
     to_ref: dict | None
@@ -755,9 +763,16 @@ class AutoSwitchEngine:
         dry_run: bool = False,
         state_path: Path | None = None,
         clock: Callable[[], float] = time.time,
+        activity_probe: Callable[[], float | None] = (
+            claude_activity.latest_transcript_mtime
+        ),
     ):
         self.switcher = switcher
         self.settings = settings
+        # Newest Claude Code transcript write (wall time), or None when it
+        # cannot be told. Read only while the active account is inside the
+        # quiet band, at most once per tick.
+        self._activity_probe = activity_probe
         # Model(s) whose per-model weekly limit also binds the switch decision
         # (empty = account-wide 5h/7d only). ``settings.model`` is a comma-
         # separated list ("Fable", "Opus,Sonnet", "all"); parse once here and
@@ -1277,6 +1292,11 @@ class AutoSwitchEngine:
                 if active_binding is not None
                 else (100.0 - active_headroom) < thresholds[current]
             )
+        quiet_early = (
+            below
+            and active_binding is not None
+            and self._quiet_early_due(settings, active_binding)
+        )
         active_entry = entries.get(current)
         if (active_headroom is None or below) and _active_reading_blind(
             active_entry, self.clock()
@@ -1301,7 +1321,9 @@ class AutoSwitchEngine:
         elif active_headroom is not None:
             self._unhealthy_ticks = 0
             self._idle_hold_since = None
-            if below:
+            if below and quiet_early:
+                trigger = "quiet-early"
+            elif below:
                 if settings.strategy != "consume-first" and not priority_mode:
                     self._emit(
                         NoSwitchEvent(
@@ -1406,7 +1428,7 @@ class AutoSwitchEngine:
             # which this is not.
             return self._stay_blind(active_binding, active_entry)
         if (
-            trigger in ("consume-first", "priority")
+            trigger in ("consume-first", "priority", "quiet-early")
             and not oauth_candidates
             and active_headroom is not None
         ):
@@ -1500,7 +1522,10 @@ class AutoSwitchEngine:
                 return self._rank_priority_candidates(
                     oauth_candidates=kw["oauth_candidates"],
                     usage=kw["usage"], headroom=kw["headroom"],
-                    current=current, active_enabled=current in switchable,
+                    current=current,
+                    # A quiet-early move leaves the active account whatever
+                    # its rank, so it competes with nobody.
+                    active_enabled=current in switchable and trigger != "quiet-early",
                     settings=settings, now=kw["now"], thresholds=thresholds,
                     policies=policies,
                 )
@@ -1622,13 +1647,27 @@ class AutoSwitchEngine:
         )
         if (
             not ordered and api_key_candidates
-            and trigger not in ("consume-first", "priority")
+            and trigger not in ("consume-first", "priority", "quiet-early")
             and not priority_active_ready
         ):
             # Last resort when we must move: metered API-key accounts
             # (unmeasurable headroom). Never for a below-threshold consume-first
             # nudge — those API-key accounts have no weekly window to consume.
             ordered = api_key_candidates
+
+        if not ordered and trigger == "quiet-early":
+            # An opportunistic move: with nowhere qualifying to land, staying
+            # is the answer, never a block.
+            self._emit(
+                NoSwitchEvent(
+                    reason="quiet-early-no-target",
+                    detail=(
+                        "idle and near the line, but no account is below "
+                        "its lines with the room a landing needs"
+                    ),
+                )
+            )
+            return TickOutcome.NO_ACTION
 
         if not ordered:
             if priority_active_ready:
@@ -1901,7 +1940,10 @@ class AutoSwitchEngine:
         if thresholds is None:
             thresholds = ThresholdMap({}, settings.threshold)
         came_from = state.get("lastSwitchFrom")
-        if trigger not in ("proactive", "consume-first") or came_from is None:
+        if (
+            trigger not in ("proactive", "consume-first", "quiet-early")
+            or came_from is None
+        ):
             return None
         # Only while we are still standing where that switch put us. A manual
         # switch away already undid the move, so there is nothing left to
@@ -2488,7 +2530,7 @@ class AutoSwitchEngine:
                 if consume_first or weekly_first
                 else None
             )
-            if trigger in ("proactive", "consume-first"):
+            if trigger in ("proactive", "consume-first", "quiet-early"):
                 # Landing must be healthy: an account at/over any of its own
                 # lines would re-trigger on the very next tick. At-limit and
                 # failover are escapes that skip this whole block — any account
@@ -2546,7 +2588,9 @@ class AutoSwitchEngine:
                 # (no lines passed), since its rollover is what gives the
                 # account room again.
                 key: tuple = most_room(num, h)
-            elif consume_first or (weekly_first and trigger == "proactive"):
+            elif consume_first or (
+                weekly_first and trigger in ("proactive", "quiet-early")
+            ):
                 # Soonest weekly reset first (unknown resets sort last), most
                 # policy headroom breaks ties, then sequence order. weekly-first
                 # keeps `best`'s headroom order for the at-limit and failover
@@ -2554,7 +2598,10 @@ class AutoSwitchEngine:
                 # (proactive) move first prefers targets with the hysteresis
                 # margin of room: one a few points under its line would need
                 # leaving again within the cooldown it is about to start.
-                tight = trigger == "proactive" and room < settings.hysteresis_pct
+                tight = (
+                    trigger in ("proactive", "quiet-early")
+                    and room < settings.hysteresis_pct
+                )
                 key = (tight, reset_ts if reset_ts is not None else float("inf"), -lh)
             else:
                 key = (-lh,)
@@ -2917,6 +2964,27 @@ class AutoSwitchEngine:
             )
         )
         return True
+
+    def _quiet_early_due(
+        self, settings: AutoSwitchSettings, binding: BindingWindow
+    ) -> bool:
+        """Whether the active account is in the quiet band and the machine idle.
+
+        The band is ``[line - quiet_band_pct, line)`` on the binding window.
+        The transcript scan runs only inside it. An unknown last write (no
+        directory, unreadable) counts as busy, so a failed scan never moves
+        the account early.
+        """
+        band = settings.quiet_band_pct
+        if band <= 0 or binding.over or binding.line - binding.pct > band:
+            return False
+        try:
+            last_write = self._activity_probe()
+        except OSError:
+            return False
+        if last_write is None:
+            return False
+        return self.clock() - last_write >= settings.quiet_seconds
 
     def _in_cooldown(self, state: dict) -> bool:
         last = state.get("lastSwitchAt")
