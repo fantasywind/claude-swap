@@ -127,6 +127,7 @@ The weekly ones exist because weekly quota left unused at its reset is lost.
 - `--weekly-threshold 97` gives the 7-day and per-model windows their own line, so the weekly budget can run higher than the 5-hour window. `--threshold`, and any per-account threshold, then governs the 5-hour window only.
 - `--quiet-band 5` switches a few points early, once every Claude Code session on the machine has been idle (`--quiet-seconds`, default 600), so the switch lands between tasks. Off by default; see [docs/auto-switch.md](docs/auto-switch.md#switching-early-while-idle).
 - `--model Fable` folds that model's weekly limit into the decision, for when you hit a per-model limit before the account-wide ones. Names are the per-model rows in `cswap list` (e.g. `Fable: 100%`), matched case-insensitively.
+- `--limit-hit-watch` also switches the moment Claude Code's transcripts record a usage-limit 429 for the active account, instead of waiting for the next usage reading ([details](https://github.com/realiti4/claude-swap/blob/main/docs/auto-switch.md#acting-on-a-limit-the-moment-claude-code-hits-it)).
 - Accounts with no 5-hour window (Ultra) are judged on their 7-day and `--model` windows alone.
 - If a usage check fails it keeps using the last-known numbers for a limited time while it retries, and an expired token on an idle machine makes it hold rather than fail over.
 - An account whose refresh token has died is quarantined and reported until you [re-add it](#refresh-expired-tokens).
@@ -394,6 +395,7 @@ cswap config get autoswitch.threshold
 cswap config set autoswitch.threshold 80  # validated: rejects out-of-range values loudly
 cswap config set autoswitch.weeklyThreshold 97  # own switch line for the 7-day/per-model windows
 cswap config set autoswitch.quietBandPct 5  # switch early once every Claude Code session is idle (see "auto")
+cswap config set autoswitch.limitHitWatch true  # switch the moment Claude Code's transcripts show a usage-limit 429
 cswap config set autoswitch.model Fable   # per-model switching (see "auto"); Fable,Opus for several
 cswap config set run.shareHistory false   # each account keeps its own chat history (see "run")
 cswap config set updates.check false      # no daily PyPI lookup for the "newer version" hint
