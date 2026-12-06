@@ -31,6 +31,11 @@ consecutive ticks, the engine fails over to any healthy candidate. When it is
 a 429 that keeps the active account's usage from being refreshed, the engine
 instead leaves only for an account it has just measured with room to spare
 (``_active_reading_blind``).
+With ``settings.limit_hit_watch`` on, a usage-limit 429 that Claude Code
+recorded in its transcripts for the active account (``claude_limit_watch``;
+``_active_limit_hit`` decides which account it belongs to) is taken as that
+account being at its limit at once, the ``limit-hit`` trigger: ranked and
+exempt from the cooldown like ``at-limit``.
 
 Cooldown and quarantine persist in ``<backup_root>/autoswitch_state.json``
 (so cron-driven ``cswap auto --once`` ticks behave across processes), mutated
@@ -53,11 +58,13 @@ from pathlib import Path
 from typing import ClassVar
 
 from claude_swap import oauth, poll_policy
+from claude_swap.claude_limit_watch import LimitHit, LimitHitWatcher
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.json_output import SCHEMA_VERSION, USAGE_TOKEN_EXPIRED
 from claude_swap.lines import BindingWindow, binding_window, line_room, window_line
 from claude_swap.locking import FileLock
 from claude_swap.models import AccountPolicy
+from claude_swap.paths import get_claude_config_home
 from claude_swap.poll_policy import (
     ESCALATION_MARGIN_PCT,
     RESET_SLACK_S,
@@ -79,6 +86,16 @@ from claude_swap.usage_store import (
 
 STATE_FILENAME = "autoswitch_state.json"
 STATE_SCHEMA_VERSION = 1
+
+# A transcript 429 counts for the active account only if it was written this
+# long after the last switch. A switch rewrites the Keychain item or the
+# credentials file at once, but a running Claude Code can keep using the
+# previous account's token until its own cache expires (about 30 s on macOS),
+# so a 429 just after the switch can still belong to the account just left.
+LIMIT_HIT_GRACE_S = 60.0
+# A 429 older than this is not acted on: the usage readings have caught up
+# by then, and switching on it would be switching on history.
+LIMIT_HIT_MAX_AGE_S = 600.0
 
 _logger = logging.getLogger("claude-swap")
 
@@ -203,6 +220,16 @@ def _all_above_margin_met(candidate_headroom: float, active_headroom: float) -> 
 # that escalation band; there it decides provisionally on the stored
 # snapshot and escalates at commit time, when a switch would actually fire
 # (the two-phase commit in _tick_inner).
+
+
+def _limit_hit_detail(hit: LimitHit) -> str:
+    """What the event says about a transcript 429 (never the file's content)."""
+    stamp = (
+        datetime.fromtimestamp(hit.timestamp, timezone.utc)
+        .isoformat(timespec="seconds")
+        .replace("+00:00", "Z")
+    )
+    return f"Claude Code transcript shows a {hit.kind} limit 429 at {stamp}"
 
 
 def _now_iso() -> str:
@@ -348,21 +375,27 @@ class PollEvent(AutoSwitchEvent):
 class SwitchEvent(AutoSwitchEvent):
     kind: ClassVar[str] = "switch"
     # "proactive" | "at-limit" | "failover" | "consume-first" | "priority"
-    # | "active-stale"
+    # | "active-stale" | "limit-hit"
     trigger: str
     from_ref: dict | None
     to_ref: dict | None
     warnings: list[str] = field(default_factory=list)
     dry_run: bool = False
+    # Why, when the trigger needs more than its name. Left out of the JSON
+    # when empty.
+    detail: str = ""
 
     def _fields(self) -> dict:
-        return {
+        fields = {
             "trigger": self.trigger,
             "from": self.from_ref,
             "to": self.to_ref,
             "warnings": self.warnings,
             "dryRun": self.dry_run,
         }
+        if self.detail:
+            fields["detail"] = self.detail
+        return fields
 
     def human(self) -> str:
         src = (
@@ -374,7 +407,8 @@ class SwitchEvent(AutoSwitchEvent):
             else "?"
         )
         prefix = "[dry-run] would switch" if self.dry_run else "Switched"
-        return f"{prefix} {src} -> {dst} ({self.trigger})"
+        suffix = f": {self.detail}" if self.detail else ""
+        return f"{prefix} {src} -> {dst} ({self.trigger}{suffix})"
 
 
 @dataclass(frozen=True)
@@ -747,6 +781,7 @@ class AutoSwitchEngine:
         dry_run: bool = False,
         state_path: Path | None = None,
         clock: Callable[[], float] = time.time,
+        limit_watch: Callable[[], LimitHit | None] | None = None,
     ):
         self.switcher = switcher
         self.settings = settings
@@ -792,6 +827,13 @@ class AutoSwitchEngine:
         # warned) on the first tick where every relevant account has readable
         # usage — adaptive polling legitimately leaves gaps before that.
         self._model_check_done = not self._models
+        # Only built when the setting is on, so a run without it never walks
+        # the transcript directory. ``limit_watch`` replaces the scan (tests).
+        self._limit_watch: Callable[[], LimitHit | None] | None = None
+        if settings.limit_hit_watch:
+            self._limit_watch = limit_watch or LimitHitWatcher(
+                get_claude_config_home() / "projects", clock=clock
+            ).scan
 
     # -- state file ---------------------------------------------------------
 
@@ -1254,6 +1296,7 @@ class AutoSwitchEngine:
             )
             return TickOutcome.NO_ACTION
 
+        limit_hit = self._active_limit_hit(state)
         active_headroom = headroom.get(current)
         active_binding: BindingWindow | None = None
         below = False
@@ -1270,7 +1313,13 @@ class AutoSwitchEngine:
                 else (100.0 - active_headroom) < thresholds[current]
             )
         active_entry = entries.get(current)
-        if (active_headroom is None or below) and _active_reading_blind(
+        if limit_hit is not None:
+            # A refusal for the limit is the account being at its limit, whatever
+            # the last reading says; the escape rules apply.
+            self._unhealthy_ticks = 0
+            self._idle_hold_since = None
+            trigger = "limit-hit"
+        elif (active_headroom is None or below) and _active_reading_blind(
             active_entry, self.clock()
         ):
             # A reading at or over its line never comes here: a crossing the
@@ -1492,7 +1541,10 @@ class AutoSwitchEngine:
                 return self._rank_priority_candidates(
                     oauth_candidates=kw["oauth_candidates"],
                     usage=kw["usage"], headroom=kw["headroom"],
-                    current=current, active_enabled=current in switchable,
+                    current=current,
+                    # A refusal for the limit ends the active account's claim
+                    # on the work, however ready its last reading looks.
+                    active_enabled=current in switchable and trigger != "limit-hit",
                     settings=settings, now=kw["now"], thresholds=thresholds,
                     policies=policies,
                 )
@@ -1609,8 +1661,13 @@ class AutoSwitchEngine:
                 thresholds=thresholds,
             )
 
-        priority_active_ready = priority_mode and current in switchable and self._priority_ready(
-            usage.get(current), headroom.get(current), settings, thresholds[current]
+        priority_active_ready = (
+            priority_mode
+            and trigger != "limit-hit"
+            and current in switchable
+            and self._priority_ready(
+                usage.get(current), headroom.get(current), settings, thresholds[current]
+            )
         )
         if (
             not ordered and api_key_candidates
@@ -1758,7 +1815,7 @@ class AutoSwitchEngine:
             if self.dry_run:
                 # Dry-run stops at the decision: no token refresh, no
                 # quarantine writes — freshening is a mutation.
-                return self._perform(num, email, trigger, left_snapshot)
+                return self._perform(num, email, trigger, left_snapshot, limit_hit)
             status = self._freshen_target(num, email)
             if status == "identity-conflict":
                 # The slot's credential is alive but belongs to a different
@@ -1789,7 +1846,7 @@ class AutoSwitchEngine:
                 continue
             if status in ("skip-live-session", "skip-live-login"):
                 continue
-            return self._perform(num, email, trigger, left_snapshot)
+            return self._perform(num, email, trigger, left_snapshot, limit_hit)
 
         if systemic or transient_failure:
             self._emit(
@@ -2363,6 +2420,10 @@ class AutoSwitchEngine:
         """
         if thresholds is None:
             thresholds = ThresholdMap({}, settings.threshold)
+        if trigger == "limit-hit":
+            # Ranked exactly as at-limit: the active account is spent, so the
+            # escape rules (no landing gate, below-line targets first) apply.
+            trigger = "at-limit"
         # weekly-first is `best` with consume-first's ranking: the same
         # departure line, landing gates, hysteresis and escapes as `best`, but
         # a proactive move picks the eligible account whose weekly window
@@ -2759,7 +2820,9 @@ class AutoSwitchEngine:
         email: str,
         trigger: str,
         left: tuple[float | None, float],
+        limit_hit: LimitHit | None = None,
     ) -> TickOutcome:
+        detail = _limit_hit_detail(limit_hit) if limit_hit else ""
         if self.dry_run:
             current = self.switcher.current_account_number()
             current_email = self.switcher.account_email(current) if current else ""
@@ -2769,6 +2832,7 @@ class AutoSwitchEngine:
                     from_ref=_ref(current, current_email) if current else None,
                     to_ref=_ref(number, email),
                     dry_run=True,
+                    detail=detail,
                 )
             )
             return TickOutcome.SWITCHED
@@ -2819,6 +2883,10 @@ class AutoSwitchEngine:
             # nulls then runs the wrong legs. Record it directly so the
             # reader never has to guess.
             state["leftTrigger"] = trigger
+            if limit_hit is not None:
+                # This 429 has been acted on; the next tick must not take the
+                # same record for a new one.
+                state["limitHitSeenAt"] = limit_hit.timestamp
             atomic_write_json(self.state_path, state)
 
         self._emit(
@@ -2827,6 +2895,7 @@ class AutoSwitchEngine:
                 from_ref=result.get("from"),
                 to_ref=result.get("to"),
                 warnings=result.get("warnings", []),
+                detail=detail,
             )
         )
         return TickOutcome.SWITCHED
@@ -2864,6 +2933,32 @@ class AutoSwitchEngine:
             line,
             settings.weekly_threshold,
         )
+
+    def _active_limit_hit(self, state: dict) -> LimitHit | None:
+        """The transcript 429 to act on for the active account, if any.
+
+        Counts only a record written after the last switch plus
+        ``LIMIT_HIT_GRACE_S`` (earlier ones belong to the account switched
+        away from), no older than ``LIMIT_HIT_MAX_AGE_S``, and not already
+        acted on (``limitHitSeenAt``).
+        """
+        if self._limit_watch is None:
+            return None
+        hit = self._limit_watch()
+        if hit is None:
+            return None
+        if self.clock() - hit.timestamp > LIMIT_HIT_MAX_AGE_S:
+            return None
+        last_switch = state.get("lastSwitchAt")
+        if (
+            isinstance(last_switch, (int, float))
+            and hit.timestamp <= last_switch + LIMIT_HIT_GRACE_S
+        ):
+            return None
+        seen = state.get("limitHitSeenAt")
+        if isinstance(seen, (int, float)) and hit.timestamp <= seen:
+            return None
+        return hit
 
     def _in_cooldown(self, state: dict) -> bool:
         last = state.get("lastSwitchAt")
