@@ -1162,6 +1162,16 @@ Defaults live in settings.json in the backup root; flags override them.
         ),
     )
     parser.add_argument(
+        "--limit-hit-watch",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Also switch at once when Claude Code's session transcripts show "
+            "a usage-limit 429 for the active account, without waiting for "
+            "the next usage reading (default: off)"
+        ),
+    )
+    parser.add_argument(
         "--strategy",
         choices=AUTOSWITCH_STRATEGIES,
         default=None,

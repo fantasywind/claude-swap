@@ -607,6 +607,18 @@ class TestMergedWithCli:
         )
         assert merged.include_api_key_accounts is True
 
+    def test_limit_hit_watch_is_off_by_default_and_overridable(self, tmp_path: Path):
+        assert load_settings(tmp_path).limit_hit_watch is False
+        settings_path(tmp_path).write_text(
+            json.dumps({"autoswitch": {"limitHitWatch": True}})
+        )
+        loaded = load_settings(tmp_path)
+        assert loaded.limit_hit_watch is True
+        assert merged_with_cli(loaded, _args(limit_hit_watch=False)).limit_hit_watch is False
+        assert merged_with_cli(
+            AutoSwitchSettings(), _args(limit_hit_watch=True)
+        ).limit_hit_watch is True
+
     def test_model_override(self):
         merged = merged_with_cli(AutoSwitchSettings(), _args(model="Fable"))
         assert merged.model == "Fable"

@@ -77,6 +77,9 @@ class AutoSwitchSettings:
     strategy: str = "best"  # Opt-in alternatives are in AUTOSWITCH_STRATEGIES.
     include_api_key_accounts: bool = False
     unhealthy_ticks: int = 3
+    # Treat a usage-limit 429 found in Claude Code's own transcripts as the
+    # active account being at its limit (see claude_limit_watch.py).
+    limit_hit_watch: bool = False
     # Comma-separated model display name(s) (e.g. "Fable" or "Fable,Opus"),
     # or "all" for every scoped window an account reports. Each named model's
     # per-model weekly limit is folded into the binding window, so the engine
@@ -217,6 +220,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "autoswitch", "unhealthyTicks", "unhealthy_ticks", "int", 1, 100,
             help="Consecutive failed polls before an account is unhealthy",
+        ),
+        SettingSpec(
+            "autoswitch", "limitHitWatch", "limit_hit_watch", "bool",
+            help="Switch at once when Claude Code's transcripts show a usage-limit 429 for the active account",
         ),
         SettingSpec(
             "autoswitch", "model", "model", "string",
@@ -783,6 +790,7 @@ def merged_with_cli(settings: AutoSwitchSettings, args) -> AutoSwitchSettings:
         ("interval", "interval_seconds"),
         ("cooldown", "cooldown_seconds"),
         ("include_api_key_accounts", "include_api_key_accounts"),
+        ("limit_hit_watch", "limit_hit_watch"),
         ("model", "model"),
         ("strategy", "strategy"),
     ):
