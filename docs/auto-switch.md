@@ -52,6 +52,18 @@ One threshold compared against the busiest window forces the same number on wind
 
 To hold an account out of rotation yourself — a work account you don't want touched, one you're resting — run `cswap disable <num|email>`; `cswap enable <num|email>` puts it back. Disabled accounts are skipped by auto-switch, bare `cswap switch`, and the `best` / `next-available` strategies, but stay fully managed and remain a valid explicit `cswap switch <num|email>` target. They show a `(disabled)` marker in `cswap list`, in the [TUI](../README.md#interactive-dashboard-tui), and in the [menu bar](../README.md#menu-bar-macos) — both of which also let you toggle the state in place (TUI: menu → *Disable / enable account…*; menu bar: *Disable / enable account*).
 
+## Acting on a limit the moment Claude Code hits it
+
+Set with `--limit-hit-watch`, or `cswap config set autoswitch.limitHitWatch true`. Off by default.
+
+Usage is read every few minutes, so the account can run out between two readings. When it does, Claude Code gets a 429 and records it in the session's transcript under `~/.claude/projects` (subagents' included). A subagent that gets one ends its turn and does not retry. With this on, each check looks at the transcripts written since the last one, and a new "You've hit your … limit" 429 makes the active account count as at its limit: it switches at once, without waiting for the next reading, ignoring the cooldown and landing as an at-limit escape does (`priority-consume-first` included, which still lands only below the lines). The event's trigger is `limit-hit`, with a `detail` saying a transcript 429 was the reason.
+
+- It closes the gap of seconds to minutes after the limit and before the switch. A subagent that already got its 429 is not brought back, so keep the threshold low enough to switch before the limit.
+- A 429 counts for the active account only if it was written more than 60 seconds after the last switch (on macOS a running Claude Code can keep the previous token for about 30 seconds) and no more than 10 minutes ago. Each 429 acts once (`limitHitSeenAt` in `autoswitch_state.json`); `--dry-run` writes none.
+- A 429 is attributed by the session-owner record Claude Code writes into the same transcript. `cswap run` profiles share `~/.claude/projects` (`run.shareHistory`), so a session pinned to another account writes its 429s there too; a 429 whose owner is a different account (by account uuid, else organization uuid) is ignored. One with no owner record is attributed by time alone.
+- Only the tail of recently written transcript files is read. Nothing in them is logged.
+- The record format was read from Claude Code 2.1.322 to 2.1.334; see `claude_limit_watch.py`.
+
 ## Per-model limits
 
 By default only the account-wide 5h/7d windows drive switching. If you work on one model and hit its **weekly per-model limit** first (e.g. Fable), add `--model Fable` (or `cswap config set autoswitch.model Fable`) to fold that model's window into the decision, so it switches off an account whose model quota is spent even while its 5h/7d windows still have room.
