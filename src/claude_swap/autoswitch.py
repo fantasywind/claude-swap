@@ -222,6 +222,17 @@ def _all_above_margin_met(candidate_headroom: float, active_headroom: float) -> 
 # (the two-phase commit in _tick_inner).
 
 
+def _owned_by(hit: LimitHit, identity: Mapping[str, str]) -> bool:
+    """Whether a hit's session owner can be the account ``identity``."""
+    uuid = identity.get("uuid") or ""
+    org = identity.get("organizationUuid") or ""
+    if hit.account_uuid and uuid:
+        return hit.account_uuid == uuid
+    if hit.organization_uuid and org:
+        return hit.organization_uuid == org
+    return True
+
+
 def _limit_hit_detail(hit: LimitHit) -> str:
     """What the event says about a transcript 429 (never the file's content)."""
     stamp = (
@@ -781,7 +792,7 @@ class AutoSwitchEngine:
         dry_run: bool = False,
         state_path: Path | None = None,
         clock: Callable[[], float] = time.time,
-        limit_watch: Callable[[], LimitHit | None] | None = None,
+        limit_watch: Callable[[], Sequence[LimitHit]] | None = None,
     ):
         self.switcher = switcher
         self.settings = settings
@@ -829,7 +840,7 @@ class AutoSwitchEngine:
         self._model_check_done = not self._models
         # Only built when the setting is on, so a run without it never walks
         # the transcript directory. ``limit_watch`` replaces the scan (tests).
-        self._limit_watch: Callable[[], LimitHit | None] | None = None
+        self._limit_watch: Callable[[], Sequence[LimitHit]] | None = None
         if settings.limit_hit_watch:
             self._limit_watch = limit_watch or LimitHitWatcher(
                 get_claude_config_home() / "projects", clock=clock
@@ -1296,7 +1307,7 @@ class AutoSwitchEngine:
             )
             return TickOutcome.NO_ACTION
 
-        limit_hit = self._active_limit_hit(state)
+        limit_hit = self._active_limit_hit(state, current)
         active_headroom = headroom.get(current)
         active_binding: BindingWindow | None = None
         below = False
@@ -2934,31 +2945,39 @@ class AutoSwitchEngine:
             settings.weekly_threshold,
         )
 
-    def _active_limit_hit(self, state: dict) -> LimitHit | None:
-        """The transcript 429 to act on for the active account, if any.
+    def _active_limit_hit(self, state: dict, current: str) -> LimitHit | None:
+        """The newest transcript 429 to act on for the active account, if any.
 
         Counts only a record written after the last switch plus
         ``LIMIT_HIT_GRACE_S`` (earlier ones belong to the account switched
-        away from), no older than ``LIMIT_HIT_MAX_AGE_S``, and not already
-        acted on (``limitHitSeenAt``).
+        away from), no older than ``LIMIT_HIT_MAX_AGE_S``, not already acted
+        on (``limitHitSeenAt``), and not written by a session of another
+        account: ``cswap run`` sessions share the transcript directory, and a
+        record whose session-owner names a different account (its uuid, else
+        its organization) is theirs. A record with no owner is attributed by
+        time alone.
         """
         if self._limit_watch is None:
             return None
-        hit = self._limit_watch()
-        if hit is None:
+        hits = self._limit_watch()
+        if not hits:
             return None
-        if self.clock() - hit.timestamp > LIMIT_HIT_MAX_AGE_S:
-            return None
+        identity = self.switcher.account_identity(current)
         last_switch = state.get("lastSwitchAt")
-        if (
-            isinstance(last_switch, (int, float))
-            and hit.timestamp <= last_switch + LIMIT_HIT_GRACE_S
-        ):
-            return None
         seen = state.get("limitHitSeenAt")
-        if isinstance(seen, (int, float)) and hit.timestamp <= seen:
-            return None
-        return hit
+        now = self.clock()
+        mine = [
+            hit
+            for hit in hits
+            if now - hit.timestamp <= LIMIT_HIT_MAX_AGE_S
+            and not (
+                isinstance(last_switch, (int, float))
+                and hit.timestamp <= last_switch + LIMIT_HIT_GRACE_S
+            )
+            and not (isinstance(seen, (int, float)) and hit.timestamp <= seen)
+            and _owned_by(hit, identity)
+        ]
+        return max(mine, key=lambda h: h.timestamp, default=None)
 
     def _in_cooldown(self, state: dict) -> bool:
         last = state.get("lastSwitchAt")

@@ -19,6 +19,13 @@ transcripts on one machine; the keys below were present on every one)::
 The 5-hour limit reads "You've hit your 5-hour limit". Other 429 records carry
 different text ("Usage credits ran out ...") and are not limit hits here.
 
+The 429 record names no account. Claude Code writes ``{"type":
+"session-owner", "accountUuid": ..., "organizationUuid": ..., "sessionId":
+...}`` records into the same file, many times over, so the latest one before a
+429 says whose it is. That matters because ``cswap run`` profiles share this
+directory (``run.shareHistory``: their ``projects`` is a symlink to it), so a
+session pinned to another account writes its 429s here too.
+
 :class:`LimitHitWatcher` keeps what it has already read, so a scan costs one
 directory walk plus a read of the tail of each file written since the last
 one. It never raises: a missing or unreadable directory finds nothing.
@@ -30,7 +37,7 @@ import json
 import os
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -53,6 +60,10 @@ class LimitHit:
 
     timestamp: float  # epoch seconds
     kind: str  # KIND_WEEKLY | KIND_FIVE_HOUR | KIND_OTHER
+    # The session-owner record in force when it was written; None when the
+    # file showed none.
+    account_uuid: str | None = None
+    organization_uuid: str | None = None
 
 
 def _parse_timestamp(value: object) -> float | None:
@@ -81,8 +92,30 @@ def _record_text(record: dict) -> str:
     return ""
 
 
+def _owner_of(record: dict) -> tuple[str | None, str | None]:
+    def text(key: str) -> str | None:
+        value = record.get(key)
+        return value.strip() or None if isinstance(value, str) else None
+
+    return text("accountUuid"), text("organizationUuid")
+
+
+def parse_session_owner(line: bytes | str) -> tuple[str | None, str | None] | None:
+    """``(accountUuid, organizationUuid)`` of a session-owner line, else None."""
+    try:
+        record = json.loads(line)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(record, dict) or record.get("type") != "session-owner":
+        return None
+    return _owner_of(record)
+
+
 def parse_limit_hit(line: bytes | str) -> LimitHit | None:
-    """The limit hit one transcript line records, or None for any other line."""
+    """The limit hit one transcript line records, or None for any other line.
+
+    The owner fields are left empty: the line does not carry them.
+    """
     try:
         record = json.loads(line)
     except (ValueError, UnicodeDecodeError):
@@ -149,11 +182,21 @@ class LimitHitWatcher:
         self._max_age_s = max_age_s
         self._clock = clock
         self._seen: dict[str, tuple[int, int]] = {}
-        self._latest: LimitHit | None = None
+        # The last session-owner seen in each file, for a tail that opens
+        # after it.
+        self._owners: dict[str, tuple[str | None, str | None]] = {}
+        # The newest hit per owner, so a newer one for another account never
+        # hides an older one for this account.
+        self._latest: dict[tuple[str | None, str | None], LimitHit] = {}
 
-    def scan(self) -> LimitHit | None:
-        """Read the files written since the last scan; return the newest hit."""
-        cutoff = self._clock() - self._max_age_s
+    def scan(self) -> list[LimitHit]:
+        """Read the files written since the last scan.
+
+        Returns the newest hit for each owner seen (within the age window),
+        newest first.
+        """
+        now = self._clock()
+        cutoff = now - self._max_age_s
         present: dict[str, tuple[int, int]] = {}
         try:
             for path, st in _transcripts(self._root):
@@ -169,15 +212,30 @@ class LimitHitWatcher:
                     # Retry on the next scan rather than remember it as read.
                     present.pop(path)
                     continue
+                owner = self._owners.get(path, (None, None))
                 for line in lines:
+                    if b'"session-owner"' in line:
+                        found = parse_session_owner(line)
+                        if found is not None:
+                            owner = found
+                        continue
                     if b"429" not in line:
                         continue
                     hit = parse_limit_hit(line)
-                    if hit and (
-                        self._latest is None or hit.timestamp > self._latest.timestamp
-                    ):
-                        self._latest = hit
+                    if hit is None:
+                        continue
+                    hit = replace(
+                        hit, account_uuid=owner[0], organization_uuid=owner[1]
+                    )
+                    known = self._latest.get(owner)
+                    if known is None or hit.timestamp > known.timestamp:
+                        self._latest[owner] = hit
+                self._owners[path] = owner
         except Exception:  # noqa: BLE001 - a watcher must never break a tick
-            return None
+            return []
         self._seen = present
-        return self._latest
+        self._owners = {p: o for p, o in self._owners.items() if p in present}
+        self._latest = {
+            k: h for k, h in self._latest.items() if h.timestamp >= cutoff
+        }
+        return sorted(self._latest.values(), key=lambda h: -h.timestamp)

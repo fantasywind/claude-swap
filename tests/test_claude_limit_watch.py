@@ -57,6 +57,19 @@ def _watcher(root: Path) -> LimitHitWatcher:
     return LimitHitWatcher(root, clock=lambda: NOW)
 
 
+def _newest(hits):
+    return hits[0] if hits else None
+
+
+def _owner(account: str | None, org: str | None = None) -> dict:
+    return {
+        "type": "session-owner",
+        "accountUuid": account,
+        "organizationUuid": org,
+        "sessionId": "s",
+    }
+
+
 def _padding_lines() -> list[str]:
     pad = json.dumps({"type": "user", "pad": "x" * 1000})
     return [pad] * ((TAIL_BYTES // 1000) + 10)
@@ -103,21 +116,21 @@ class TestParse:
 
 class TestScan:
     def test_missing_directory(self, tmp_path):
-        assert _watcher(tmp_path / "nope").scan() is None
+        assert _watcher(tmp_path / "nope").scan() == []
 
     def test_finds_newest_across_files_including_subagents(self, tmp_path):
         _write(tmp_path / "p" / "s1.jsonl", _record(NOW - 120))
         _write(tmp_path / "p" / "s1" / "subagents" / "a.jsonl", _record(NOW - 30))
-        hit = _watcher(tmp_path).scan()
+        hit = _newest(_watcher(tmp_path).scan())
         assert hit is not None and abs(hit.timestamp - (NOW - 30)) < 0.001
 
     def test_ignores_files_older_than_the_window(self, tmp_path):
         _write(tmp_path / "old.jsonl", _record(NOW - 3600), mtime=NOW - 3600)
-        assert _watcher(tmp_path).scan() is None
+        assert _watcher(tmp_path).scan() == []
 
     def test_ignores_non_jsonl(self, tmp_path):
         _write(tmp_path / "notes.txt", _record(NOW))
-        assert _watcher(tmp_path).scan() is None
+        assert _watcher(tmp_path).scan() == []
 
     def test_skips_bad_lines_and_non_errors(self, tmp_path):
         _write(
@@ -127,14 +140,14 @@ class TestScan:
             {"type": "user", "message": {"content": "hit your limit 429"}},
             _record(NOW - 1),
         )
-        hit = _watcher(tmp_path).scan()
+        hit = _newest(_watcher(tmp_path).scan())
         assert hit is not None and abs(hit.timestamp - (NOW - 1)) < 0.001
 
     def test_reads_only_files_changed_since_the_last_scan(self, tmp_path, monkeypatch):
         quiet = _write(tmp_path / "quiet.jsonl", _record(NOW - 50))
         busy = _write(tmp_path / "busy.jsonl", {"type": "user"})
         watcher = _watcher(tmp_path)
-        assert watcher.scan() is not None
+        assert watcher.scan()
 
         with busy.open("a") as handle:
             handle.write(json.dumps(_record(NOW - 2)) + "\n")
@@ -148,7 +161,7 @@ class TestScan:
             return real_open(path, *args, **kwargs)
 
         monkeypatch.setattr("builtins.open", spy)
-        hit = watcher.scan()
+        hit = _newest(watcher.scan())
         monkeypatch.undo()
         assert opened == [str(busy)]
         assert str(quiet) not in opened
@@ -158,7 +171,7 @@ class TestScan:
         _write(tmp_path / "s.jsonl", _record(NOW - 10))
         watcher = _watcher(tmp_path)
         first = watcher.scan()
-        assert first is not None
+        assert first
         assert watcher.scan() == first
 
     def test_reads_the_tail_of_a_large_file(self, tmp_path):
@@ -166,12 +179,12 @@ class TestScan:
             tmp_path / "big.jsonl",
             _record(NOW - 100), *_padding_lines(), _record(NOW - 3),
         )
-        hit = _watcher(tmp_path).scan()
+        hit = _newest(_watcher(tmp_path).scan())
         assert hit is not None and abs(hit.timestamp - (NOW - 3)) < 0.001
 
     def test_a_record_before_the_tail_is_not_read(self, tmp_path):
         _write(tmp_path / "big.jsonl", _record(NOW - 100), *_padding_lines())
-        assert _watcher(tmp_path).scan() is None
+        assert _watcher(tmp_path).scan() == []
 
     def test_unreadable_file_is_retried(self, tmp_path, monkeypatch):
         path = _write(tmp_path / "s.jsonl", _record(NOW - 4))
@@ -184,6 +197,51 @@ class TestScan:
             return real_open(p, *args, **kwargs)
 
         monkeypatch.setattr("builtins.open", failing)
-        assert watcher.scan() is None
+        assert watcher.scan() == []
         monkeypatch.undo()
-        assert watcher.scan() is not None
+        assert watcher.scan()
+
+
+class TestOwner:
+    def test_hit_carries_the_latest_owner_before_it(self, tmp_path):
+        _write(
+            tmp_path / "s.jsonl",
+            _owner("uuid-old", "org-old"), _owner("uuid-1", "org-1"),
+            _record(NOW - 5),
+        )
+        [hit] = _watcher(tmp_path).scan()
+        assert (hit.account_uuid, hit.organization_uuid) == ("uuid-1", "org-1")
+
+    def test_owner_after_the_hit_does_not_apply(self, tmp_path):
+        _write(tmp_path / "s.jsonl", _record(NOW - 5), _owner("uuid-2", "org-2"))
+        [hit] = _watcher(tmp_path).scan()
+        assert hit.account_uuid is None and hit.organization_uuid is None
+
+    def test_no_owner_in_the_file_is_none(self, tmp_path):
+        _write(tmp_path / "s.jsonl", _record(NOW - 5))
+        [hit] = _watcher(tmp_path).scan()
+        assert hit.account_uuid is None
+
+    def test_owner_is_remembered_for_a_later_tail(self, tmp_path):
+        path = _write(tmp_path / "s.jsonl", _owner("uuid-1", "org-1"))
+        watcher = _watcher(tmp_path)
+        assert watcher.scan() == []
+        with path.open("a") as handle:
+            handle.write(json.dumps(_record(NOW - 2)) + "\n")
+        os.utime(path, (NOW + 1, NOW + 1))
+        [hit] = watcher.scan()
+        assert hit.account_uuid == "uuid-1"
+
+    def test_a_newer_hit_of_another_owner_does_not_hide_an_older_one(self, tmp_path):
+        _write(tmp_path / "a.jsonl", _owner("uuid-1"), _record(NOW - 50))
+        _write(tmp_path / "b.jsonl", _owner("uuid-2"), _record(NOW - 5))
+        hits = _watcher(tmp_path).scan()
+        assert [h.account_uuid for h in hits] == ["uuid-2", "uuid-1"]
+
+    def test_the_newest_per_owner_is_kept(self, tmp_path):
+        _write(
+            tmp_path / "a.jsonl",
+            _owner("uuid-1"), _record(NOW - 50), _record(NOW - 20),
+        )
+        [hit] = _watcher(tmp_path).scan()
+        assert abs(hit.timestamp - (NOW - 20)) < 0.001

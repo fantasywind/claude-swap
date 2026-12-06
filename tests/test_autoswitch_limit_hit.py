@@ -19,12 +19,20 @@ class Watch:
     """An injected scan: returns whatever hit the test sets, counts its calls."""
 
     def __init__(self) -> None:
-        self.hit: LimitHit | None = None
+        self.hits: list[LimitHit] = []
         self.calls = 0
 
-    def __call__(self) -> LimitHit | None:
+    @property
+    def hit(self) -> LimitHit | None:
+        return self.hits[0] if self.hits else None
+
+    @hit.setter
+    def hit(self, value: LimitHit | None) -> None:
+        self.hits = [] if value is None else [value]
+
+    def __call__(self) -> list[LimitHit]:
         self.calls += 1
-        return self.hit
+        return self.hits
 
 
 def build(temp_home, *, watch: bool = True, **settings):
@@ -194,3 +202,49 @@ def test_priority_strategy_with_no_ready_candidate_holds(temp_home):
     usage = {"1": _usage(10), "2": _usage(95), "3": _usage(100)}
     assert h.tick_with_usage(usage) is TickOutcome.BLOCKED
     assert h.active_number() == 1
+
+
+def owned(h: EngineHarness, seconds_ago: float, account: str | None, org=None):
+    return LimitHit(
+        timestamp=h.clock() - seconds_ago, kind=KIND_WEEKLY,
+        account_uuid=account, organization_uuid=org,
+    )
+
+
+def test_hit_of_another_account_is_ignored(temp_home):
+    h, scan = build(temp_home)
+    scan.hit = owned(h, 5, "uuid-2")
+    assert h.tick_with_usage(low_usage()) is TickOutcome.NO_ACTION
+    assert not switches(h)
+    assert "limitHitSeenAt" not in h.state()
+
+
+def test_hit_of_the_active_account_triggers(temp_home):
+    h, scan = build(temp_home)
+    scan.hit = owned(h, 5, "uuid-1")
+    assert h.tick_with_usage(low_usage()) is TickOutcome.SWITCHED
+    assert switches(h)[0].trigger == "limit-hit"
+
+
+def test_hit_without_an_owner_is_attributed_by_time(temp_home):
+    h, scan = build(temp_home)
+    scan.hit = owned(h, 5, None)
+    assert h.tick_with_usage(low_usage()) is TickOutcome.SWITCHED
+
+
+def test_organization_decides_when_there_is_no_account_uuid(temp_home):
+    h, scan = build(temp_home)
+    data = h.switcher._get_sequence_data()
+    data["accounts"]["1"]["organizationUuid"] = "org-1"
+    h.switcher._write_json(h.switcher.sequence_file, data)
+    scan.hit = owned(h, 5, None, "org-other")
+    assert h.tick_with_usage(low_usage()) is TickOutcome.NO_ACTION
+    scan.hit = owned(h, 5, None, "org-1")
+    assert h.tick_with_usage(low_usage()) is TickOutcome.SWITCHED
+
+
+def test_newer_hit_of_another_account_does_not_hide_this_ones(temp_home):
+    h, scan = build(temp_home)
+    scan.hits = [owned(h, 2, "uuid-2"), owned(h, 30, "uuid-1")]
+    assert h.tick_with_usage(low_usage()) is TickOutcome.SWITCHED
+    assert h.state()["limitHitSeenAt"] == scan.hits[1].timestamp
