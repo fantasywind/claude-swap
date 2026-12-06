@@ -1144,6 +1144,15 @@ Defaults live in settings.json in the backup root; flags override them.
         help="Minimum time between proactive switches (default 300)",
     )
     parser.add_argument(
+        "--max-switches-per-hour",
+        type=int,
+        metavar="N",
+        help=(
+            "Most switches auto-switch chooses for itself per hour (0-60; "
+            "default 0, no limit). Running out of quota still switches"
+        ),
+    )
+    parser.add_argument(
         "--model",
         metavar="NAMES",
         help=(

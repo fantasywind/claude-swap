@@ -363,6 +363,13 @@ class TestSetUnsetSetting:
         with pytest.raises(ConfigError, match="integer"):
             set_setting(tmp_path, "autoswitch.unhealthyTicks", "3.5")
 
+    def test_max_switches_per_hour_defaults_off_and_is_bounded(self, tmp_path: Path):
+        assert load_settings(tmp_path).max_switches_per_hour == 0
+        assert set_setting(tmp_path, "autoswitch.maxSwitchesPerHour", "4") == 4
+        assert load_settings(tmp_path).max_switches_per_hour == 4
+        with pytest.raises(ConfigError, match="between 0 and 60"):
+            set_setting(tmp_path, "autoswitch.maxSwitchesPerHour", "61")
+
     def test_set_rejects_out_of_range_without_writing(self, tmp_path: Path):
         with pytest.raises(ConfigError, match="between 40 and 99.9"):
             set_setting(tmp_path, "autoswitch.threshold", "200")

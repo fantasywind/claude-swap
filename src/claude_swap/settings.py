@@ -77,6 +77,8 @@ class AutoSwitchSettings:
     strategy: str = "best"  # Opt-in alternatives are in AUTOSWITCH_STRATEGIES.
     include_api_key_accounts: bool = False
     unhealthy_ticks: int = 3
+    # Most switches the engine chooses for itself per hour; 0 = no limit.
+    max_switches_per_hour: int = 0
     # Comma-separated model display name(s) (e.g. "Fable" or "Fable,Opus"),
     # or "all" for every scoped window an account reports. Each named model's
     # per-model weekly limit is folded into the binding window, so the engine
@@ -217,6 +219,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "autoswitch", "unhealthyTicks", "unhealthy_ticks", "int", 1, 100,
             help="Consecutive failed polls before an account is unhealthy",
+        ),
+        SettingSpec(
+            "autoswitch", "maxSwitchesPerHour", "max_switches_per_hour", "int", 0, 60,
+            help="Most voluntary switches per hour (0: no limit); at-limit and failover escapes are exempt",
         ),
         SettingSpec(
             "autoswitch", "model", "model", "string",
@@ -867,6 +873,7 @@ def merged_with_cli(settings: AutoSwitchSettings, args) -> AutoSwitchSettings:
         ("weekly_threshold", "weekly_threshold"),
         ("interval", "interval_seconds"),
         ("cooldown", "cooldown_seconds"),
+        ("max_switches_per_hour", "max_switches_per_hour"),
         ("include_api_key_accounts", "include_api_key_accounts"),
         ("model", "model"),
         ("strategy", "strategy"),
