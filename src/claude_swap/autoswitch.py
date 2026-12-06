@@ -32,7 +32,8 @@ a 429 that keeps the active account's usage from being refreshed, the engine
 instead leaves only for an account it has just measured with room to spare
 (``_active_reading_blind``).
 
-Cooldown and quarantine persist in ``<backup_root>/autoswitch_state.json``
+Cooldown, the recent switch times behind ``max_switches_per_hour`` and
+quarantine persist in ``<backup_root>/autoswitch_state.json``
 (so cron-driven ``cswap auto --once`` ticks behave across processes), mutated
 read-modify-write under a dedicated file lock.
 """
@@ -79,6 +80,13 @@ from claude_swap.usage_store import (
 
 STATE_FILENAME = "autoswitch_state.json"
 STATE_SCHEMA_VERSION = 1
+# Triggers the engine chooses for itself. The cooldown and the hourly switch
+# budget hold these; ``at-limit`` and ``failover`` leave an account that cannot
+# be used and are never held.
+_DISCRETIONARY_TRIGGERS = ("proactive", "consume-first", "priority", "active-stale")
+# Every switch rewrites the prompt cache of all running sessions on the new
+# account; the cache lives one hour, so the budget counts over the same hour.
+SWITCH_BUDGET_WINDOW_S = 3600.0
 
 _logger = logging.getLogger("claude-swap")
 
@@ -1364,12 +1372,12 @@ class AutoSwitchEngine:
                 return TickOutcome.NO_ACTION
             trigger = "failover"
 
-        if (
-            trigger in ("proactive", "consume-first", "priority", "active-stale")
-            and self._in_cooldown(state)
-        ):
-            self._emit(NoSwitchEvent(reason="cooldown"))
-            return TickOutcome.NO_ACTION
+        if trigger in _DISCRETIONARY_TRIGGERS:
+            if self._in_cooldown(state):
+                self._emit(NoSwitchEvent(reason="cooldown"))
+                return TickOutcome.NO_ACTION
+            if self._emit_if_budget_spent(state):
+                return TickOutcome.NO_ACTION
 
         # -- candidate selection ------------------------------------------
         switchable = self.switcher.switchable_account_numbers()
@@ -2781,12 +2789,12 @@ class AutoSwitchEngine:
         # state lock.
         with self._state_lock():
             state = self._read_state()
-            if (
-                trigger in ("proactive", "consume-first", "priority", "active-stale")
-                and self._in_cooldown(state)
-            ):
-                self._emit(NoSwitchEvent(reason="cooldown"))
-                return TickOutcome.NO_ACTION
+            if trigger in _DISCRETIONARY_TRIGGERS:
+                if self._in_cooldown(state):
+                    self._emit(NoSwitchEvent(reason="cooldown"))
+                    return TickOutcome.NO_ACTION
+                if self._emit_if_budget_spent(state):
+                    return TickOutcome.NO_ACTION
 
             result = self.switcher.switch_to(number, json_output=True)
             if not result or not result.get("switched"):
@@ -2801,6 +2809,9 @@ class AutoSwitchEngine:
             state["schemaVersion"] = STATE_SCHEMA_VERSION
             state["lastSwitchAt"] = self.clock()
             state["lastSwitchTo"] = number
+            state["recentSwitchAt"] = [
+                *self._recent_switches(state), state["lastSwitchAt"]
+            ]
             # WHERE we came from, so the next tick can refuse to undo this,
             # and WHAT IT LOOKED LIKE, so that refusal has a release that burn
             # cannot fake. See `_left_account_recovered` for why the present
@@ -2864,6 +2875,48 @@ class AutoSwitchEngine:
             line,
             settings.weekly_threshold,
         )
+
+    def _recent_switches(self, state: dict) -> list[float]:
+        """Switch times from ``recentSwitchAt`` still inside the budget window.
+
+        Entries that are not numbers, or lie in the future, are dropped: a
+        clock that stepped back must not hold the budget spent for an hour.
+        """
+        now = self.clock()
+        raw = state.get("recentSwitchAt")
+        if not isinstance(raw, list):
+            return []
+        return sorted(
+            float(t)
+            for t in raw
+            if isinstance(t, (int, float))
+            and not isinstance(t, bool)
+            and now - SWITCH_BUDGET_WINDOW_S < t <= now
+        )
+
+    def _emit_if_budget_spent(self, state: dict) -> bool:
+        """Emit ``switch-budget`` and return True when ``maxSwitchesPerHour``
+        switches already happened in the last hour. Only the discretionary
+        triggers ask: ``at-limit`` and ``failover`` leave an account that
+        cannot be used."""
+        limit = self.settings.max_switches_per_hour
+        if limit <= 0:
+            return False
+        recent = self._recent_switches(state)
+        if len(recent) < limit:
+            return False
+        frees_at = recent[len(recent) - limit] + SWITCH_BUDGET_WINDOW_S
+        wait_min = max(1, math.ceil((frees_at - self.clock()) / 60))
+        self._emit(
+            NoSwitchEvent(
+                reason="switch-budget",
+                detail=(
+                    f"{len(recent)}/{limit} switches in the last hour; "
+                    f"next one allowed in ~{wait_min} min"
+                ),
+            )
+        )
+        return True
 
     def _in_cooldown(self, state: dict) -> bool:
         last = state.get("lastSwitchAt")
