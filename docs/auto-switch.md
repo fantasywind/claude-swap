@@ -43,6 +43,7 @@ Usage is read every few minutes, so the account can run out between two readings
 
 - It closes the gap of seconds to minutes after the limit and before the switch. A subagent that already got its 429 is not brought back, so keep the threshold low enough to switch before the limit.
 - A 429 counts for the active account only if it was written more than 60 seconds after the last switch (on macOS a running Claude Code can keep the previous token for about 30 seconds) and no more than 10 minutes ago. Each 429 acts once (`limitHitSeenAt` in `autoswitch_state.json`); `--dry-run` writes none.
+- A 429 is attributed by the session-owner record Claude Code writes into the same transcript. `cswap run` profiles share `~/.claude/projects` (`run.shareHistory`), so a session pinned to another account writes its 429s there too; a 429 whose owner is a different account (by account uuid, else organization uuid) is ignored. One with no owner record is attributed by time alone.
 - Only the tail of recently written transcript files is read. Nothing in them is logged.
 - The record format was read from Claude Code 2.1.322 to 2.1.334; see `claude_limit_watch.py`.
 
