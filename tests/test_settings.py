@@ -1067,3 +1067,24 @@ class TestAccountDialogHint:
     ):
         _write(claude_settings, body)
         assert account_dialog_disabled(claude_settings) is False
+
+
+class TestQuietEarlySettings:
+    def test_defaults_off(self, tmp_path: Path):
+        loaded = load_settings(tmp_path)
+        assert loaded.quiet_band_pct == 0.0
+        assert loaded.quiet_seconds == 600
+
+    def test_clamped_on_load(self, tmp_path: Path):
+        settings_path(tmp_path).write_text(
+            '{"autoswitch": {"quietBandPct": 99, "quietSeconds": 5}}'
+        )
+        loaded = load_settings(tmp_path)
+        assert loaded.quiet_band_pct == 30.0
+        assert loaded.quiet_seconds == 60
+
+    def test_cli_flags_override(self):
+        merged = merged_with_cli(
+            AutoSwitchSettings(), _args(quiet_band=5.0, quiet_seconds=900)
+        )
+        assert (merged.quiet_band_pct, merged.quiet_seconds) == (5.0, 900)
