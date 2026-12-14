@@ -496,6 +496,16 @@ class TestUnrecognizedKeys:
         ]
         assert load_settings(tmp_path) == AutoSwitchSettings()
 
+    def test_chrome_section_keys_are_recognized(self, tmp_path: Path):
+        settings_path(tmp_path).write_text(json.dumps({
+            "chrome": {
+                "enabled": True, "debugPort": 9333, "automationDir": "x",
+                "sourceProfile": "Default", "autoLaunch": True, "bridgePort": 8765,
+                "artifactSync": True,
+            },
+        }))
+        assert unrecognized_keys(tmp_path) == [UnrecognizedKey("chrome.artifactSync")]
+
     def test_unrelated_key_gets_no_suggestion(self, tmp_path: Path):
         settings_path(tmp_path).write_text(json.dumps({
             "futureSection": {"x": 1},

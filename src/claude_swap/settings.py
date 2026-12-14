@@ -320,6 +320,9 @@ _SECTION_KEYS: dict[str, tuple[str, ...]] = {
         for section in _SECTION_DEFAULT_SOURCES
     },
     "artifacts": ("enabled",),
+    "chrome": (
+        "enabled", "debugPort", "automationDir", "sourceProfile", "autoLaunch", "bridgePort",
+    ),
 }
 
 # How alike two names must be (difflib ratio, compared without case) before
