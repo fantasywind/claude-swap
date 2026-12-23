@@ -384,7 +384,7 @@ def test_artifact_runner_switch_and_periodic_hooks(tmp_path: Path, monkeypatch):
     runner.background = True
     runner.maybe_sync_artifacts("3")
     assert runner.wait_idle(timeout=5.0)
-    assert called == ["3"]
+    assert called == [art.ALL_ACCOUNTS]
 
     called.clear()
     runner.maybe_sync_artifacts("3")
@@ -476,7 +476,7 @@ def test_other_invite_failures_are_recorded_but_retried(tmp_path: Path):
         assert len(rep.errors) == 2 and rep.blocked == 0
     assert len(api.posts) == 4
     entry = art.ArtifactSyncState(tmp_path).failures()[_FRAME]
-    assert art.describe_failure(entry) == "HTTP 429 invite_daily_cap"
+    assert "daily invitation limit" in art.describe_failure(entry)
 
 
 def test_status_lists_artifacts_that_could_not_be_shared(temp_home: Path, capsys):
@@ -598,3 +598,98 @@ def test_status_shows_a_refused_session_with_a_future_expiry(temp_home: Path, ca
 def test_renew_hint_names_the_browser_when_the_key_came_from_it():
     acc = art.ArtifactAccount(slot="3", email="c@example.com", org_uuid="o", from_browser=True)
     assert "`cswap chrome capture 3`" in acc.renew_hint()
+
+
+class _PerOwnerApi:
+    """Each account owns one artifact; invitations and acceptances are recorded."""
+
+    def __init__(self, revoked: set[str] = frozenset(), capped: set[str] = frozenset(), owned: int = 1):
+        self.revoked, self.capped, self.owned = set(revoked), set(capped), owned
+        self.posts: list[tuple[str, str]] = []
+        self.accepted: set[tuple[str, str]] = set()
+        self.broken: str | None = None
+
+    def __call__(self, method, url, sk, *, body=None, timeout=15.0):
+        me = sk[-1]
+        if me in self.revoked:
+            return 401, {"error": "unauthorized"}
+        if "/api/frame/artifacts?" in url:
+            if me == self.broken:
+                raise RuntimeError("boom")
+            return 200, {"artifacts": [
+                {"id": f"{me}{i}" + "a" * 6 + "-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "rel": "mine", "title": f"{me}{i}"}
+                for i in range(self.owned)]}
+        if "/api/frame/invites/" in url:
+            return 200, {"invites": []}
+        if "/accept?" in url:
+            self.accepted.add((url.split("/invitation/")[1][0], me))
+            return 200, {"role": "editor"}
+        if "/api/frame/invite/" in url:
+            self.posts.append((me, body["email"]))
+            if body["email"] in self.capped:
+                return 429, {"reason": "invite_daily_cap"}
+            return 200, {"created": True, "invite": {"id": f"{me}-{body['email']}", "status": "pending"}}
+        pytest.fail(f"unexpected request: {method} {url}")
+
+
+_ALL_PAIRS = {(a, b) for a in "123" for b in "123" if a != b}
+
+
+def _periodic(root: Path, api) -> None:
+    art.sync_after_switch(root, art.ArtifactSyncSettings(enabled=True), art.ALL_ACCOUNTS, requester=api)
+
+
+def test_a_refused_account_does_not_hold_up_the_others_and_catches_up(tmp_path: Path):
+    _seed_three(tmp_path)
+    api = _PerOwnerApi(revoked={"3"})
+    _periodic(tmp_path, api)
+    assert api.accepted == {("1", "2"), ("2", "1")}
+    assert _rejected_slots(tmp_path) == ["3"]
+
+    api.posts.clear()
+    _periodic(tmp_path, api)
+    assert api.posts == []  # no invitation is spent on the refused account
+
+    api.revoked = set()
+    _periodic(tmp_path, api)  # its own pass succeeds and clears the mark
+    _periodic(tmp_path, api)
+    assert _rejected_slots(tmp_path) == []
+    assert api.accepted == _ALL_PAIRS
+
+
+def test_an_unexpected_error_in_one_owner_pass_leaves_the_others_running(tmp_path: Path):
+    _seed_three(tmp_path)
+    api = _PerOwnerApi()
+    api.broken = "1"
+    rep = art.sync_artifacts(tmp_path, requester=api)
+    assert api.accepted == {p for p in _ALL_PAIRS if p[0] != "1"}
+    assert rep.errors == ["owner a@example.com: boom"]
+
+
+def test_daily_invitation_limit_stops_only_that_invitee_and_backs_off(tmp_path: Path, monkeypatch):
+    _seed_three(tmp_path)
+    api = _PerOwnerApi(capped={"c@example.com"}, owned=3)
+    _periodic(tmp_path, api)
+    assert api.accepted == {("1", "2"), ("2", "1"), ("3", "1"), ("3", "2")}
+    assert api.posts.count(("1", "c@example.com")) == 1
+    assert len(art.ArtifactSyncState(tmp_path).failures()) == 6
+
+    api.posts.clear()
+    _periodic(tmp_path, api)
+    assert api.posts == []
+
+    api.capped = set()
+    later = time.time() + art.INVITE_CAP_RETRY_S + 60
+    monkeypatch.setattr(art.time, "time", lambda: later)
+    _periodic(tmp_path, api)
+    assert api.accepted == _ALL_PAIRS
+    assert art.ArtifactSyncState(tmp_path).failures() == {}
+
+
+def test_manual_sync_retries_the_invitation_limit_at_once(tmp_path: Path):
+    _seed_three(tmp_path)
+    api = _PerOwnerApi(capped={"c@example.com"})
+    art.sync_artifacts(tmp_path, requester=api)
+    api.capped = set()
+    art.sync_artifacts(tmp_path, requester=api)
+    assert api.accepted == _ALL_PAIRS

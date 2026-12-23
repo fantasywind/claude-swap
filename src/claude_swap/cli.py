@@ -2546,7 +2546,7 @@ Examples:
         print(f"{accent('Watching')} claude.ai artifacts every {int(interval)}s (Ctrl+C to stop)...")
         try:
             while True:
-                rep = art.sync_artifacts(root, limit=max(1, args.limit), force=False)
+                rep = art.sync_artifacts(root, limit=max(1, args.limit), background=True)
                 if rep.details or rep.errors or rep.expired_accounts:
                     _print_report(rep)
                 time.sleep(interval)

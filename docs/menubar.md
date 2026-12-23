@@ -21,7 +21,7 @@ Open Claude Code sessions can pause after a switch until you answer Claude Code'
 
 ## Artifacts
 
-The *Artifacts* submenu exposes `cswap artifact` from the menu bar: trigger a background sync (recent 10 or 48), share a single artifact URL (pre-filled from your clipboard when it holds a `claude.ai` artifact link), view live sync progress and web-login warnings (missing, expiring, or rejected by claude.ai; a rejected login is also announced once in a notification), and toggle *Auto-sync artifacts* (`artifacts.enabled` in `settings.json`).
+The *Artifacts* submenu exposes `cswap artifact` from the menu bar: trigger a background sync (recent 10 or 48), share a single artifact URL (pre-filled from your clipboard when it holds a `claude.ai` artifact link), view live sync progress and web-login warnings (missing, expiring, or rejected by claude.ai; a rejected login is also announced once in a notification), and toggle *Auto-sync artifacts* (`artifacts.enabled` in `settings.json`). Auto-sync covers every account, so one with a rejected login does not hold up the others; what it missed is shared once it is signed in again.
 
 ## The wrapper app
 
