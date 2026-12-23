@@ -35,6 +35,12 @@ without them is accepted). Only a new version can change that answer, so
 ``ArtifactSyncState`` remembers it with the artifact's ``updated_at`` and
 background passes skip the artifact until that value moves.
 
+A session key can stop working before its cookie expires, for example when the
+account signs out of claude.ai in a browser: requests made with it then answer
+HTTP 401. ``ArtifactSyncState`` remembers a refused key by its fingerprint, so
+``ArtifactAccount.rejected`` turns false again as soon as the slot holds another
+key or the same key is accepted.
+
 Session keys live in ``<backup_root>/artifact_sessions.json`` (chmod 0600),
 registered with ``cswap artifact add-session``. If an account has no entry
 there yet, ``SessionVault`` also checks ``chrome_web_sessions.json`` if present
@@ -44,6 +50,7 @@ never imports ``switcher.py``; never prints or logs session keys.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -318,6 +325,8 @@ class ArtifactAccount:
     session_key: str = ""
     captured_at: int = 0
     session_expires_at: float = 0.0  # epoch seconds (0 = unknown)
+    from_browser: bool = False  # the key comes from the Claude Browser's stored login
+    rejected: bool = False  # claude.ai last answered this key with HTTP 401
 
     def has_session(self) -> bool:
         return bool(self.email and self.org_uuid and self.session_key)
@@ -327,6 +336,19 @@ class ArtifactAccount:
             return None
         cur = time.time() if now is None else now
         return (self.session_expires_at - cur) / 86400.0
+
+    def renew_hint(self) -> str:
+        """How to give this slot a working session again."""
+        if self.from_browser:
+            return (
+                f"sign in to claude.ai as {self.email} in the Claude Browser, "
+                f"then `cswap chrome capture {self.slot}`"
+            )
+        return f"run `cswap artifact add-session --account {self.slot}`"
+
+
+def _key_fingerprint(session_key: str) -> str:
+    return hashlib.sha256(session_key.encode("utf-8")).hexdigest()[:12]
 
 
 def load_artifact_accounts(backup_root: Path) -> list[ArtifactAccount]:
@@ -342,6 +364,7 @@ def load_artifact_accounts(backup_root: Path) -> list[ArtifactAccount]:
 
     vault = SessionVault(root)
     fallback = _read_optional_web_vault(root)
+    rejected = ArtifactSyncState(root).rejected_keys()
     slots = sorted(
         set(seq_accounts.keys()) | vault.slot_numbers() | set(fallback.keys()),
         key=lambda n: (0, int(n)) if str(n).isdigit() else (1, str(n)),
@@ -391,6 +414,9 @@ def load_artifact_accounts(backup_root: Path) -> list[ArtifactAccount]:
                 session_key=session_key,
                 captured_at=captured_at,
                 session_expires_at=expires_at,
+                from_browser=v_entry is None and bool(session_key),
+                rejected=bool(session_key)
+                and (rejected.get(str(num)) or {}).get("key") == _key_fingerprint(session_key),
             )
         )
     return out
@@ -457,6 +483,7 @@ def add_session_key(
         account_uuid=acc_uuid,
         org_uuid=org_uuid,
     )
+    ArtifactSyncState(backup_root).clear_rejected_key(slot)
     return slot, email
 
 
@@ -571,6 +598,40 @@ class ArtifactSyncState:
         failures = data.get("failures")
         if isinstance(failures, dict) and failures.pop(frame_uuid.lower(), None) is not None:
             self._write(data)
+
+    def rejected_keys(self) -> dict[str, dict]:
+        """Session keys claude.ai refused, by slot: ``{"key": <fingerprint>, "rejectedAt"}``."""
+        raw = self._read().get("rejectedSessions")
+        if not isinstance(raw, dict):
+            return {}
+        return {slot: entry for slot, entry in raw.items() if isinstance(entry, dict)}
+
+    def record_rejected_key(self, slot: str, session_key: str) -> None:
+        data = self._read()
+        rejected = data.get("rejectedSessions")
+        if not isinstance(rejected, dict):
+            rejected = data["rejectedSessions"] = {}
+        rejected[str(slot)] = {
+            "key": _key_fingerprint(session_key),
+            "rejectedAt": int(time.time() * 1000),
+        }
+        self._write(data)
+
+    def clear_rejected_key(self, slot: str) -> None:
+        data = self._read()
+        rejected = data.get("rejectedSessions")
+        if isinstance(rejected, dict) and rejected.pop(str(slot), None) is not None:
+            self._write(data)
+
+    def mark_rejection_notified(self, slots: list[str]) -> None:
+        data = self._read()
+        rejected = data.get("rejectedSessions")
+        if not isinstance(rejected, dict):
+            return
+        for slot in slots:
+            if isinstance(rejected.get(slot), dict):
+                rejected[slot]["notified"] = True
+        self._write(data)
 
     def summary(self) -> dict:
         synced = self._read().get("synced")
@@ -871,6 +932,50 @@ def _sync_owner_pass(
     return report
 
 
+def _watch_sessions(
+    accounts: list[ArtifactAccount], state: ArtifactSyncState, requester: Requester
+) -> Requester:
+    """Wrap ``requester`` to remember which slots' session keys claude.ai refuses.
+
+    Logs a refused key once, not on every pass that meets it again.
+    """
+    by_key = {a.session_key: a for a in accounts if a.session_key}
+    rejected = {a.slot for a in accounts if a.rejected}
+
+    def _request(method: str, url: str, session_key: str, **kwargs) -> tuple[int, dict | None]:
+        status, data = requester(method, url, session_key, **kwargs)
+        acc = by_key.get(session_key)
+        if acc is None:
+            return status, data
+        if status == 401 and acc.slot not in rejected:
+            rejected.add(acc.slot)
+            state.record_rejected_key(acc.slot, session_key)
+            _logger.warning(
+                "artifact-sync: claude.ai rejected the session of %s; %s", acc.email, acc.renew_hint()
+            )
+        elif 200 <= status < 300 and acc.slot in rejected:
+            rejected.discard(acc.slot)
+            state.clear_rejected_key(acc.slot)
+        return status, data
+
+    return _request
+
+
+def take_unnotified_rejections(backup_root: Path) -> list[ArtifactAccount]:
+    """Accounts whose session was refused and not announced yet; marks them announced."""
+    state = ArtifactSyncState(backup_root)
+    entries = state.rejected_keys()
+    if all(entry.get("notified") for entry in entries.values()):
+        return []
+    fresh = [
+        acc for acc in load_artifact_accounts(backup_root)
+        if acc.rejected and not entries.get(acc.slot, {}).get("notified")
+    ]
+    if fresh:
+        state.mark_rejection_notified([acc.slot for acc in fresh])
+    return fresh
+
+
 def _merge_reports(reports: list[SyncReport]) -> SyncReport:
     merged = SyncReport()
     for r in reports:
@@ -928,6 +1033,7 @@ def share_artifact(
         targets = list(usable)
 
     state = ArtifactSyncState(backup_root)
+    requester = _watch_sessions(usable, state, requester)
 
     if owner is not None:
         return _sync_owner_pass(
@@ -1014,6 +1120,7 @@ def sync_artifacts(
         targets = list(usable)
 
     state = ArtifactSyncState(backup_root)
+    requester = _watch_sessions(usable, state, requester)
     reports: list[SyncReport] = []
     for owner in owners:
         peer_targets = [t for t in targets if t.slot != owner.slot]
@@ -1059,11 +1166,6 @@ def sync_after_switch(
                 rep.accepted,
                 rep.upgraded,
                 outgoing_slot,
-            )
-        if rep.expired_accounts:
-            _logger.warning(
-                "artifact-sync: claude.ai session expired for %s (re-add with `cswap artifact add-session`)",
-                ", ".join(rep.expired_accounts),
             )
         if rep.errors:
             _logger.warning("artifact-sync: %s", "; ".join(rep.errors[:3]))

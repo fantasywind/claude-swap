@@ -798,6 +798,13 @@ def format_artifact_notification(report) -> tuple[str, str]:
     return ("Artifacts synced", body)
 
 
+def format_artifact_rejection(accounts) -> tuple[str, str]:
+    """``(subtitle, message)`` announcing accounts whose claude.ai session was refused."""
+    who = ", ".join(a.email for a in accounts)
+    hint = accounts[0].renew_hint() if len(accounts) == 1 else "see `cswap artifact status`"
+    return ("Artifact sync — signed out", f"claude.ai rejected the session of {who}: {hint}.")
+
+
 def extract_clipboard_artifact_url(text: str) -> str:
     """Return ``text`` stripped if it looks like a claude.ai artifact URL, else ''."""
     s = (text or "").strip()
@@ -960,6 +967,7 @@ def run(switcher) -> int:
                 if store_only:
                     self._snapshot_source.refresh_plans()
                 self.switcher._artifacts.maybe_sync_artifacts(snap.get("active_number"))
+                self._queue_artifact_rejections()
             finally:
                 self._refreshing = False
 
@@ -1301,6 +1309,9 @@ def run(switcher) -> int:
                 if not acc.has_session():
                     expiring.append(f"{acc.email or acc.slot} (missing)")
                     continue
+                if acc.rejected:
+                    expiring.append(f"{acc.email} (signed out)")
+                    continue
                 days = acc.days_until_expiry()
                 if days is not None and days <= 5:
                     expiring.append(
@@ -1333,6 +1344,19 @@ def run(switcher) -> int:
             auto_item.state = 1 if art_settings.enabled else 0
             menu.add(auto_item)
             return menu
+
+        def _queue_artifact_rejections(self):
+            """Announce, once, sessions a background sync found refused."""
+            if not self.switcher._artifacts.active:
+                return
+            from claude_swap.artifact_sync import take_unnotified_rejections
+
+            with self._artifact_lock:
+                if self._artifact_busy or self._artifact_notice is not None:
+                    return  # retried on the next refresh
+                fresh = take_unnotified_rejections(self.switcher.backup_dir)
+                if fresh:
+                    self._artifact_notice = format_artifact_rejection(fresh)
 
         def _drain_artifact_events(self):
             with self._artifact_lock:

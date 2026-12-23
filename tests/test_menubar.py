@@ -1067,6 +1067,17 @@ def test_format_artifact_status_idle_and_busy():
     assert menubar.format_artifact_status(True, ev_list, 0, True) == "Syncing [list …] · fetching artifacts"
 
 
+def test_format_artifact_rejection_names_account_and_fix():
+    from claude_swap.artifact_sync import ArtifactAccount
+
+    one = ArtifactAccount(slot="3", email="c@x.com", org_uuid="o", from_browser=True)
+    two = ArtifactAccount(slot="4", email="d@x.com", org_uuid="o")
+    _, body = menubar.format_artifact_rejection([one])
+    assert "c@x.com" in body and "cswap chrome capture 3" in body
+    _, both = menubar.format_artifact_rejection([one, two])
+    assert "c@x.com, d@x.com" in both and "cswap artifact status" in both
+
+
 def test_format_artifact_notification_variants():
     from claude_swap.artifact_sync import SyncReport
 

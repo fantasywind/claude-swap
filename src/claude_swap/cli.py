@@ -2379,6 +2379,10 @@ Examples:
                 print(f"    {dimmed('✗')} {acc.slot} {acc.email or '(unknown)'}  "
                       f"{dimmed('→ run `cswap artifact add-session`')}")
                 continue
+            if acc.rejected:
+                print(f"    {dimmed('✗')} {acc.slot} {acc.email} ({acc.org_uuid[:8]}…)  "
+                      f"{dimmed(f'[rejected by claude.ai] → {acc.renew_hint()}')}")
+                continue
             days = acc.days_until_expiry()
             if days is None:
                 exp_hint = ""
@@ -2431,8 +2435,10 @@ Examples:
         if rep.blocked:
             summary += f", blocked={rep.blocked} (see `cswap artifact status`)"
         print(dimmed(f"Summary: {summary}"))
+        hints = {a.email: a.renew_hint() for a in art.load_artifact_accounts(root)}
         for em in rep.expired_accounts:
-            error(f"Session expired for {em} — re-register with `cswap artifact add-session`.")
+            error(f"claude.ai rejected the session of {em}: "
+                  f"{hints.get(em, 'run `cswap artifact add-session`')}.")
         for msg in rep.errors:
             error(msg)
 

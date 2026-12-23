@@ -507,3 +507,94 @@ def test_remote_text_cannot_carry_control_characters(tmp_path: Path):
     entry = art.ArtifactSyncState(tmp_path).failures()[_FRAME]
     for text in (*rep.errors, entry["title"], entry["path"]):
         assert text.isprintable()
+
+
+class _RevokedApi(_FakeFrameApi):
+    """Answers 401 for the given session keys."""
+
+    def __init__(self, revoked: set[str]):
+        super().__init__(_INVITED)
+        self.revoked = revoked
+
+    def __call__(self, method, url, sk, **kw):
+        if sk in self.revoked:
+            return 401, {"error": "unauthorized"}
+        return super().__call__(method, url, sk, **kw)
+
+
+def _rejected_slots(root: Path) -> list[str]:
+    return [a.slot for a in art.load_artifact_accounts(root) if a.rejected]
+
+
+@pytest.mark.parametrize("owner", ["1", "2"])
+def test_refused_session_is_remembered_and_logged_once(tmp_path: Path, caplog, owner: str):
+    """Slot 1's key is refused, whether it owns the artifact or is invited to it."""
+    _seed_three(tmp_path)
+    api = _RevokedApi({"sk-ant-sid01-1"})
+    settings = art.ArtifactSyncSettings(enabled=True)
+    with caplog.at_level("WARNING", logger="claude-swap"):
+        for _ in range(3):
+            art.sync_after_switch(tmp_path, settings, owner, requester=api)
+    assert _rejected_slots(tmp_path) == ["1"]
+    assert sum("rejected the session of a@example.com" in r.message for r in caplog.records) == 1
+    assert "sk-ant" not in caplog.text
+    assert "sk-ant" not in (tmp_path / art.STATE_FILENAME).read_text(encoding="utf-8")
+
+
+def test_network_failure_is_not_a_refused_session(tmp_path: Path):
+    _seed_three(tmp_path)
+    art.sync_artifacts(tmp_path, requester=lambda *a, **k: (0, {"error": "offline"}))
+    assert _rejected_slots(tmp_path) == []
+
+
+def test_refused_session_clears_with_a_new_key_or_an_accepted_request(tmp_path: Path):
+    _seed_three(tmp_path)
+    api = _RevokedApi({"sk-ant-sid01-1"})
+    art.sync_artifacts(tmp_path, owner_ref="1", requester=api)
+    assert _rejected_slots(tmp_path) == ["1"]
+
+    api.revoked = set()
+    art.sync_artifacts(tmp_path, owner_ref="1", requester=api)
+    assert _rejected_slots(tmp_path) == []
+
+    api.revoked = {"sk-ant-sid01-1"}
+    art.sync_artifacts(tmp_path, owner_ref="1", requester=api)
+    vault = art.SessionVault(tmp_path)
+    vault.put("1", session_key="sk-ant-sid01-new", email="a@example.com")
+    assert _rejected_slots(tmp_path) == []
+
+
+def test_refused_session_is_announced_once_per_key(tmp_path: Path):
+    _seed_three(tmp_path)
+    api = _RevokedApi({"sk-ant-sid01-1", "sk-ant-sid01-new"})
+    assert art.take_unnotified_rejections(tmp_path) == []
+    art.sync_artifacts(tmp_path, owner_ref="1", requester=api)
+    assert [a.slot for a in art.take_unnotified_rejections(tmp_path)] == ["1"]
+    art.sync_artifacts(tmp_path, owner_ref="1", requester=api)
+    assert art.take_unnotified_rejections(tmp_path) == []
+
+    org = art.load_artifact_accounts(tmp_path)[0].org_uuid
+    art.SessionVault(tmp_path).put(
+        "1", session_key="sk-ant-sid01-new", email="a@example.com", org_uuid=org)
+    art.sync_artifacts(tmp_path, owner_ref="1", requester=api)
+    assert [a.slot for a in art.take_unnotified_rejections(tmp_path)] == ["1"]
+
+
+def test_status_shows_a_refused_session_with_a_future_expiry(temp_home: Path, capsys):
+    from claude_swap import cli, paths
+
+    root = paths.get_backup_root()
+    root.mkdir(parents=True, exist_ok=True)
+    _seed_three(root)
+    art.sync_artifacts(root, owner_ref="1", requester=_RevokedApi({"sk-ant-sid01-1"}))
+    cli._artifact_command(["status"])
+    lines = capsys.readouterr().out.splitlines()
+    row = next(line for line in lines if "a@example.com" in line)
+    assert "rejected by claude.ai" in row and "add-session --account 1" in row
+    assert "valid" not in row
+    assert "valid" in next(line for line in lines if "b@example.com" in line)
+
+
+def test_renew_hint_names_the_browser_when_the_key_came_from_it():
+    acc = art.ArtifactAccount(slot="3", email="c@example.com", org_uuid="o", from_browser=True)
+    assert "`cswap chrome capture 3`" in acc.renew_hint()
