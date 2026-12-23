@@ -384,7 +384,7 @@ def test_artifact_runner_switch_and_periodic_hooks(tmp_path: Path, monkeypatch):
     runner.background = True
     runner.maybe_sync_artifacts("3")
     assert runner.wait_idle(timeout=5.0)
-    assert called == ["3"]
+    assert called == [art.ALL_ACCOUNTS]
 
     called.clear()
     runner.maybe_sync_artifacts("3")
@@ -476,7 +476,7 @@ def test_other_invite_failures_are_recorded_but_retried(tmp_path: Path):
         assert len(rep.errors) == 2 and rep.blocked == 0
     assert len(api.posts) == 4
     entry = art.ArtifactSyncState(tmp_path).failures()[_FRAME]
-    assert art.describe_failure(entry) == "HTTP 429 invite_daily_cap"
+    assert "daily invitation limit" in art.describe_failure(entry)
 
 
 def test_status_lists_artifacts_that_could_not_be_shared(temp_home: Path, capsys):
@@ -507,3 +507,189 @@ def test_remote_text_cannot_carry_control_characters(tmp_path: Path):
     entry = art.ArtifactSyncState(tmp_path).failures()[_FRAME]
     for text in (*rep.errors, entry["title"], entry["path"]):
         assert text.isprintable()
+
+
+class _RevokedApi(_FakeFrameApi):
+    """Answers 401 for the given session keys."""
+
+    def __init__(self, revoked: set[str]):
+        super().__init__(_INVITED)
+        self.revoked = revoked
+
+    def __call__(self, method, url, sk, **kw):
+        if sk in self.revoked:
+            return 401, {"error": "unauthorized"}
+        return super().__call__(method, url, sk, **kw)
+
+
+def _rejected_slots(root: Path) -> list[str]:
+    return [a.slot for a in art.load_artifact_accounts(root) if a.rejected]
+
+
+@pytest.mark.parametrize("owner", ["1", "2"])
+def test_refused_session_is_remembered_and_logged_once(tmp_path: Path, caplog, owner: str):
+    """Slot 1's key is refused, whether it owns the artifact or is invited to it."""
+    _seed_three(tmp_path)
+    api = _RevokedApi({"sk-ant-sid01-1"})
+    settings = art.ArtifactSyncSettings(enabled=True)
+    with caplog.at_level("WARNING", logger="claude-swap"):
+        for _ in range(3):
+            art.sync_after_switch(tmp_path, settings, owner, requester=api)
+    assert _rejected_slots(tmp_path) == ["1"]
+    assert sum("rejected the session of a@example.com" in r.message for r in caplog.records) == 1
+    assert "sk-ant" not in caplog.text
+    assert "sk-ant" not in (tmp_path / art.STATE_FILENAME).read_text(encoding="utf-8")
+
+
+def test_network_failure_is_not_a_refused_session(tmp_path: Path):
+    _seed_three(tmp_path)
+    art.sync_artifacts(tmp_path, requester=lambda *a, **k: (0, {"error": "offline"}))
+    assert _rejected_slots(tmp_path) == []
+
+
+def test_refused_session_clears_with_a_new_key_or_an_accepted_request(tmp_path: Path):
+    _seed_three(tmp_path)
+    api = _RevokedApi({"sk-ant-sid01-1"})
+    art.sync_artifacts(tmp_path, owner_ref="1", requester=api)
+    assert _rejected_slots(tmp_path) == ["1"]
+
+    api.revoked = set()
+    art.sync_artifacts(tmp_path, owner_ref="1", requester=api)
+    assert _rejected_slots(tmp_path) == []
+
+    api.revoked = {"sk-ant-sid01-1"}
+    art.sync_artifacts(tmp_path, owner_ref="1", requester=api)
+    vault = art.SessionVault(tmp_path)
+    vault.put("1", session_key="sk-ant-sid01-new", email="a@example.com")
+    assert _rejected_slots(tmp_path) == []
+
+
+def test_refused_session_is_announced_once_per_key(tmp_path: Path):
+    _seed_three(tmp_path)
+    api = _RevokedApi({"sk-ant-sid01-1", "sk-ant-sid01-new"})
+    assert art.take_unnotified_rejections(tmp_path) == []
+    art.sync_artifacts(tmp_path, owner_ref="1", requester=api)
+    assert [a.slot for a in art.take_unnotified_rejections(tmp_path)] == ["1"]
+    art.sync_artifacts(tmp_path, owner_ref="1", requester=api)
+    assert art.take_unnotified_rejections(tmp_path) == []
+
+    org = art.load_artifact_accounts(tmp_path)[0].org_uuid
+    art.SessionVault(tmp_path).put(
+        "1", session_key="sk-ant-sid01-new", email="a@example.com", org_uuid=org)
+    art.sync_artifacts(tmp_path, owner_ref="1", requester=api)
+    assert [a.slot for a in art.take_unnotified_rejections(tmp_path)] == ["1"]
+
+
+def test_status_shows_a_refused_session_with_a_future_expiry(temp_home: Path, capsys):
+    from claude_swap import cli, paths
+
+    root = paths.get_backup_root()
+    root.mkdir(parents=True, exist_ok=True)
+    _seed_three(root)
+    art.sync_artifacts(root, owner_ref="1", requester=_RevokedApi({"sk-ant-sid01-1"}))
+    cli._artifact_command(["status"])
+    lines = capsys.readouterr().out.splitlines()
+    row = next(line for line in lines if "a@example.com" in line)
+    assert "rejected by claude.ai" in row and "add-session --account 1" in row
+    assert "valid" not in row
+    assert "valid" in next(line for line in lines if "b@example.com" in line)
+
+
+def test_renew_hint_names_the_browser_when_the_key_came_from_it():
+    acc = art.ArtifactAccount(slot="3", email="c@example.com", org_uuid="o", from_browser=True)
+    assert "`cswap chrome capture 3`" in acc.renew_hint()
+
+
+class _PerOwnerApi:
+    """Each account owns one artifact; invitations and acceptances are recorded."""
+
+    def __init__(self, revoked: set[str] = frozenset(), capped: set[str] = frozenset(), owned: int = 1):
+        self.revoked, self.capped, self.owned = set(revoked), set(capped), owned
+        self.posts: list[tuple[str, str]] = []
+        self.accepted: set[tuple[str, str]] = set()
+        self.broken: str | None = None
+
+    def __call__(self, method, url, sk, *, body=None, timeout=15.0):
+        me = sk[-1]
+        if me in self.revoked:
+            return 401, {"error": "unauthorized"}
+        if "/api/frame/artifacts?" in url:
+            if me == self.broken:
+                raise RuntimeError("boom")
+            return 200, {"artifacts": [
+                {"id": f"{me}{i}" + "a" * 6 + "-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "rel": "mine", "title": f"{me}{i}"}
+                for i in range(self.owned)]}
+        if "/api/frame/invites/" in url:
+            return 200, {"invites": []}
+        if "/accept?" in url:
+            self.accepted.add((url.split("/invitation/")[1][0], me))
+            return 200, {"role": "editor"}
+        if "/api/frame/invite/" in url:
+            self.posts.append((me, body["email"]))
+            if body["email"] in self.capped:
+                return 429, {"reason": "invite_daily_cap"}
+            return 200, {"created": True, "invite": {"id": f"{me}-{body['email']}", "status": "pending"}}
+        pytest.fail(f"unexpected request: {method} {url}")
+
+
+_ALL_PAIRS = {(a, b) for a in "123" for b in "123" if a != b}
+
+
+def _periodic(root: Path, api) -> None:
+    art.sync_after_switch(root, art.ArtifactSyncSettings(enabled=True), art.ALL_ACCOUNTS, requester=api)
+
+
+def test_a_refused_account_does_not_hold_up_the_others_and_catches_up(tmp_path: Path):
+    _seed_three(tmp_path)
+    api = _PerOwnerApi(revoked={"3"})
+    _periodic(tmp_path, api)
+    assert api.accepted == {("1", "2"), ("2", "1")}
+    assert _rejected_slots(tmp_path) == ["3"]
+
+    api.posts.clear()
+    _periodic(tmp_path, api)
+    assert api.posts == []  # no invitation is spent on the refused account
+
+    api.revoked = set()
+    _periodic(tmp_path, api)  # its own pass succeeds and clears the mark
+    _periodic(tmp_path, api)
+    assert _rejected_slots(tmp_path) == []
+    assert api.accepted == _ALL_PAIRS
+
+
+def test_an_unexpected_error_in_one_owner_pass_leaves_the_others_running(tmp_path: Path):
+    _seed_three(tmp_path)
+    api = _PerOwnerApi()
+    api.broken = "1"
+    rep = art.sync_artifacts(tmp_path, requester=api)
+    assert api.accepted == {p for p in _ALL_PAIRS if p[0] != "1"}
+    assert rep.errors == ["owner a@example.com: boom"]
+
+
+def test_daily_invitation_limit_stops_only_that_invitee_and_backs_off(tmp_path: Path, monkeypatch):
+    _seed_three(tmp_path)
+    api = _PerOwnerApi(capped={"c@example.com"}, owned=3)
+    _periodic(tmp_path, api)
+    assert api.accepted == {("1", "2"), ("2", "1"), ("3", "1"), ("3", "2")}
+    assert api.posts.count(("1", "c@example.com")) == 1
+    assert len(art.ArtifactSyncState(tmp_path).failures()) == 6
+
+    api.posts.clear()
+    _periodic(tmp_path, api)
+    assert api.posts == []
+
+    api.capped = set()
+    later = time.time() + art.INVITE_CAP_RETRY_S + 60
+    monkeypatch.setattr(art.time, "time", lambda: later)
+    _periodic(tmp_path, api)
+    assert api.accepted == _ALL_PAIRS
+    assert art.ArtifactSyncState(tmp_path).failures() == {}
+
+
+def test_manual_sync_retries_the_invitation_limit_at_once(tmp_path: Path):
+    _seed_three(tmp_path)
+    api = _PerOwnerApi(capped={"c@example.com"})
+    art.sync_artifacts(tmp_path, requester=api)
+    api.capped = set()
+    art.sync_artifacts(tmp_path, requester=api)
+    assert api.accepted == _ALL_PAIRS

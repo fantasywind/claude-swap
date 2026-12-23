@@ -35,6 +35,20 @@ without them is accepted). Only a new version can change that answer, so
 ``ArtifactSyncState`` remembers it with the artifact's ``updated_at`` and
 background passes skip the artifact until that value moves.
 
+A session key can stop working before its cookie expires, for example when the
+account signs out of claude.ai in a browser: requests made with it then answer
+HTTP 401. ``ArtifactSyncState`` remembers a refused key by its fingerprint, so
+``ArtifactAccount.rejected`` turns false again as soon as the slot holds another
+key or the same key is accepted.
+
+Accounts are independent of each other in a sync. Each owner's pass stands
+alone, and a background sync covers every account, not only the active one. It
+does not invite an account whose session is refused, since nothing could accept
+the invitation; that account's own pass still runs and notices when it works
+again. Invitations are limited per day (HTTP 429 ``invite_daily_cap``): the
+rest of a pass stops inviting the account that hit the limit, and background
+syncs leave the artifacts it blocked alone for ``INVITE_CAP_RETRY_S``.
+
 Session keys live in ``<backup_root>/artifact_sessions.json`` (chmod 0600),
 registered with ``cswap artifact add-session``. If an account has no entry
 there yet, ``SessionVault`` also checks ``chrome_web_sessions.json`` if present
@@ -44,6 +58,7 @@ never imports ``switcher.py``; never prints or logs session keys.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -89,6 +104,9 @@ SESSIONS_FILENAME = "artifact_sessions.json"
 LEGACY_WEB_VAULT_FILENAME = "chrome_web_sessions.json"
 STATE_FILENAME = "artifact_sync_state.json"
 REASON_UNSCANNABLE = "unscannable"
+REASON_INVITE_CAP = "invite_daily_cap"
+INVITE_CAP_RETRY_S = 3600.0
+ALL_ACCOUNTS = ""  # an owner slot standing for every account
 
 
 # --------------------------------------------------------------------------- #
@@ -318,6 +336,8 @@ class ArtifactAccount:
     session_key: str = ""
     captured_at: int = 0
     session_expires_at: float = 0.0  # epoch seconds (0 = unknown)
+    from_browser: bool = False  # the key comes from the Claude Browser's stored login
+    rejected: bool = False  # claude.ai last answered this key with HTTP 401
 
     def has_session(self) -> bool:
         return bool(self.email and self.org_uuid and self.session_key)
@@ -327,6 +347,19 @@ class ArtifactAccount:
             return None
         cur = time.time() if now is None else now
         return (self.session_expires_at - cur) / 86400.0
+
+    def renew_hint(self) -> str:
+        """How to give this slot a working session again."""
+        if self.from_browser:
+            return (
+                f"sign in to claude.ai as {self.email} in the Claude Browser, "
+                f"then `cswap chrome capture {self.slot}`"
+            )
+        return f"run `cswap artifact add-session --account {self.slot}`"
+
+
+def _key_fingerprint(session_key: str) -> str:
+    return hashlib.sha256(session_key.encode("utf-8")).hexdigest()[:12]
 
 
 def load_artifact_accounts(backup_root: Path) -> list[ArtifactAccount]:
@@ -342,6 +375,7 @@ def load_artifact_accounts(backup_root: Path) -> list[ArtifactAccount]:
 
     vault = SessionVault(root)
     fallback = _read_optional_web_vault(root)
+    rejected = ArtifactSyncState(root).rejected_keys()
     slots = sorted(
         set(seq_accounts.keys()) | vault.slot_numbers() | set(fallback.keys()),
         key=lambda n: (0, int(n)) if str(n).isdigit() else (1, str(n)),
@@ -391,6 +425,9 @@ def load_artifact_accounts(backup_root: Path) -> list[ArtifactAccount]:
                 session_key=session_key,
                 captured_at=captured_at,
                 session_expires_at=expires_at,
+                from_browser=v_entry is None and bool(session_key),
+                rejected=bool(session_key)
+                and (rejected.get(str(num)) or {}).get("key") == _key_fingerprint(session_key),
             )
         )
     return out
@@ -457,6 +494,7 @@ def add_session_key(
         account_uuid=acc_uuid,
         org_uuid=org_uuid,
     )
+    ArtifactSyncState(backup_root).clear_rejected_key(slot)
     return slot, email
 
 
@@ -572,6 +610,40 @@ class ArtifactSyncState:
         if isinstance(failures, dict) and failures.pop(frame_uuid.lower(), None) is not None:
             self._write(data)
 
+    def rejected_keys(self) -> dict[str, dict]:
+        """Session keys claude.ai refused, by slot: ``{"key": <fingerprint>, "rejectedAt"}``."""
+        raw = self._read().get("rejectedSessions")
+        if not isinstance(raw, dict):
+            return {}
+        return {slot: entry for slot, entry in raw.items() if isinstance(entry, dict)}
+
+    def record_rejected_key(self, slot: str, session_key: str) -> None:
+        data = self._read()
+        rejected = data.get("rejectedSessions")
+        if not isinstance(rejected, dict):
+            rejected = data["rejectedSessions"] = {}
+        rejected[str(slot)] = {
+            "key": _key_fingerprint(session_key),
+            "rejectedAt": int(time.time() * 1000),
+        }
+        self._write(data)
+
+    def clear_rejected_key(self, slot: str) -> None:
+        data = self._read()
+        rejected = data.get("rejectedSessions")
+        if isinstance(rejected, dict) and rejected.pop(str(slot), None) is not None:
+            self._write(data)
+
+    def mark_rejection_notified(self, slots: list[str]) -> None:
+        data = self._read()
+        rejected = data.get("rejectedSessions")
+        if not isinstance(rejected, dict):
+            return
+        for slot in slots:
+            if isinstance(rejected.get(slot), dict):
+                rejected[slot]["notified"] = True
+        self._write(data)
+
     def summary(self) -> dict:
         synced = self._read().get("synced")
         if not isinstance(synced, dict):
@@ -620,6 +692,8 @@ def describe_failure(entry: dict) -> str:
             f"claude.ai cannot review {path}, so other organizations cannot open it; "
             "change the file (embedded fonts are a known cause) and publish again"
         )
+    if reason == REASON_INVITE_CAP:
+        return "claude.ai's daily invitation limit was reached; auto-sync tries again later"
     return f"HTTP {entry.get('status', 0)} {reason}".strip()
 
 
@@ -632,6 +706,7 @@ def _sync_owner_pass(
     limit: int = DEFAULT_SYNC_LIMIT,
     force: bool = False,
     only_ids: list[str] | None = None,
+    background: bool = False,
     on_progress: ProgressCallback | None = None,
     requester: Requester = _http_request,
 ) -> SyncReport:
@@ -706,8 +781,16 @@ def _sync_owner_pass(
             ]
             report.blocked = len(blocked)
             candidates = [c for c in candidates if c not in blocked]
+        if background:
+            retry_before = (time.time() - INVITE_CAP_RETRY_S) * 1000
+            candidates = [
+                c for c in candidates
+                if (failures.get(c["id"]) or {}).get("reason") != REASON_INVITE_CAP
+                or failures[c["id"]].get("failedAt", 0) <= retry_before
+            ]
 
     pending_by_email: dict[str, list[dict]] = {}
+    capped: dict[str, dict] = {}  # invitee -> the failure that hit the daily limit
     total_arts = len(candidates)
     if total_arts > 0:
         _emit(on_progress, ProgressEvent("invite", owner.email, 0, total_arts))
@@ -783,6 +866,9 @@ def _sync_owner_pass(
 
             if failure is not None and failure["reason"] == REASON_UNSCANNABLE:
                 continue  # The version is refused, whoever the invitee is.
+            if email in capped:
+                failure = capped[email]
+                continue
 
             post_url = f"{API_BASE}/api/frame/invite/{urllib.parse.quote(fid)}?org={org_q}"
             s1, d1 = requester("POST", post_url, owner.session_key, body={"email": email, "role": role})
@@ -796,6 +882,8 @@ def _sync_owner_pass(
                     "reason": _plain(body1.get("reason")),
                     "path": _plain(body1.get("path")),
                 }
+                if failure["reason"] == REASON_INVITE_CAP:
+                    capped[email] = failure
                 if failure["reason"] == REASON_UNSCANNABLE:
                     report.errors.append(f"{label} ({fid}): {describe_failure(failure)}")
                 else:
@@ -871,6 +959,50 @@ def _sync_owner_pass(
     return report
 
 
+def _watch_sessions(
+    accounts: list[ArtifactAccount], state: ArtifactSyncState, requester: Requester
+) -> Requester:
+    """Wrap ``requester`` to remember which slots' session keys claude.ai refuses.
+
+    Logs a refused key once, not on every pass that meets it again.
+    """
+    by_key = {a.session_key: a for a in accounts if a.session_key}
+    rejected = {a.slot for a in accounts if a.rejected}
+
+    def _request(method: str, url: str, session_key: str, **kwargs) -> tuple[int, dict | None]:
+        status, data = requester(method, url, session_key, **kwargs)
+        acc = by_key.get(session_key)
+        if acc is None:
+            return status, data
+        if status == 401 and acc.slot not in rejected:
+            rejected.add(acc.slot)
+            state.record_rejected_key(acc.slot, session_key)
+            _logger.warning(
+                "artifact-sync: claude.ai rejected the session of %s; %s", acc.email, acc.renew_hint()
+            )
+        elif 200 <= status < 300 and acc.slot in rejected:
+            rejected.discard(acc.slot)
+            state.clear_rejected_key(acc.slot)
+        return status, data
+
+    return _request
+
+
+def take_unnotified_rejections(backup_root: Path) -> list[ArtifactAccount]:
+    """Accounts whose session was refused and not announced yet; marks them announced."""
+    state = ArtifactSyncState(backup_root)
+    entries = state.rejected_keys()
+    if all(entry.get("notified") for entry in entries.values()):
+        return []
+    fresh = [
+        acc for acc in load_artifact_accounts(backup_root)
+        if acc.rejected and not entries.get(acc.slot, {}).get("notified")
+    ]
+    if fresh:
+        state.mark_rejection_notified([acc.slot for acc in fresh])
+    return fresh
+
+
 def _merge_reports(reports: list[SyncReport]) -> SyncReport:
     merged = SyncReport()
     for r in reports:
@@ -928,6 +1060,7 @@ def share_artifact(
         targets = list(usable)
 
     state = ArtifactSyncState(backup_root)
+    requester = _watch_sessions(usable, state, requester)
 
     if owner is not None:
         return _sync_owner_pass(
@@ -983,10 +1116,15 @@ def sync_artifacts(
     role: str = DEFAULT_ROLE,
     limit: int = DEFAULT_SYNC_LIMIT,
     force: bool = False,
+    background: bool = False,
     on_progress: ProgressCallback | None = None,
     requester: Requester = _http_request,
 ) -> SyncReport:
-    """Sync owned artifacts across managed accounts with stored session keys."""
+    """Sync owned artifacts across managed accounts with stored session keys.
+
+    ``background`` leaves out work known to fail for now: inviting accounts
+    whose session is refused, and artifacts the daily invitation limit blocked.
+    """
     if role not in VALID_ROLES:
         raise ValueError(f"invalid role {role!r}; choose from {', '.join(VALID_ROLES)}")
 
@@ -1014,23 +1152,31 @@ def sync_artifacts(
         targets = list(usable)
 
     state = ArtifactSyncState(backup_root)
+    requester = _watch_sessions(usable, state, requester)
     reports: list[SyncReport] = []
     for owner in owners:
         peer_targets = [t for t in targets if t.slot != owner.slot]
         if not peer_targets:
             continue
-        reports.append(
-            _sync_owner_pass(
-                owner,
-                peer_targets,
-                state,
-                role=role,
-                limit=limit,
-                force=force,
-                on_progress=on_progress,
-                requester=requester,
+        if background and not owner.rejected:
+            # A refused owner keeps them all: its pass is what notices a recovery.
+            peer_targets = [t for t in peer_targets if not t.rejected]
+        try:
+            reports.append(
+                _sync_owner_pass(
+                    owner,
+                    peer_targets,
+                    state,
+                    role=role,
+                    limit=limit,
+                    force=force,
+                    background=background,
+                    on_progress=on_progress,
+                    requester=requester,
+                )
             )
-        )
+        except Exception as exc:  # noqa: BLE001
+            reports.append(SyncReport(errors=[f"owner {owner.email}: {_plain(exc)}"]))
     return _merge_reports(reports)
 
 
@@ -1042,28 +1188,27 @@ def sync_after_switch(
     limit: int = SWITCH_SYNC_LIMIT,
     requester: Requester = _http_request,
 ) -> SyncReport | None:
-    """Best-effort incremental sync of an account's recent artifacts."""
+    """Best-effort incremental sync of an account's recent artifacts.
+
+    ``outgoing_slot`` may be ``ALL_ACCOUNTS``.
+    """
     if not settings.enabled:
         return None
     try:
         rep = sync_artifacts(
             backup_root,
-            owner_ref=str(outgoing_slot),
+            owner_ref=str(outgoing_slot) or None,
             limit=limit,
             force=False,
+            background=True,
             requester=requester,
         )
         if rep.accepted or rep.upgraded:
             _logger.info(
-                "artifact-sync: shared %d accepted / %d upgraded from account %s",
+                "artifact-sync: shared %d accepted / %d upgraded from %s",
                 rep.accepted,
                 rep.upgraded,
-                outgoing_slot,
-            )
-        if rep.expired_accounts:
-            _logger.warning(
-                "artifact-sync: claude.ai session expired for %s (re-add with `cswap artifact add-session`)",
-                ", ".join(rep.expired_accounts),
+                f"account {outgoing_slot}" if outgoing_slot else "all accounts",
             )
         if rep.errors:
             _logger.warning("artifact-sync: %s", "; ".join(rep.errors[:3]))
@@ -1121,14 +1266,15 @@ class ArtifactSyncRunner:
             if self._last_periodic is not None and now - self._last_periodic < PERIODIC_SYNC_INTERVAL_S:
                 return
             self._last_periodic = now
-        self._schedule(str(active_account))
+        self._schedule(ALL_ACCOUNTS)
 
     def _schedule(self, owner_slot: str) -> None:
         if not self.background:
-            sync_after_switch(self._backup_root, self._s, owner_slot)
+            self._sync(owner_slot)
             return
         with self._lock:
-            self._pending_slot = owner_slot
+            if self._pending_slot != ALL_ACCOUNTS:  # already covers any one slot
+                self._pending_slot = owner_slot
             if self._thread is None or not self._thread.is_alive():
                 self._thread = threading.Thread(target=self._worker, name="artifact-sync", daemon=True)
                 self._thread.start()
@@ -1140,7 +1286,11 @@ class ArtifactSyncRunner:
                 if slot is None:
                     self._thread = None
                     return
-            sync_after_switch(self._backup_root, self._s, slot)
+            self._sync(slot)
+
+    def _sync(self, slot: str) -> None:
+        limit = DEFAULT_SYNC_LIMIT if slot == ALL_ACCOUNTS else SWITCH_SYNC_LIMIT
+        sync_after_switch(self._backup_root, self._s, slot, limit=limit)
 
     def wait_idle(self, timeout: float | None = None) -> bool:
         with self._lock:
